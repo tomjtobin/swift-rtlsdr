@@ -1,0 +1,138 @@
+import CRTLSDR
+import Foundation
+import SwiftRTLSDR
+
+private func computeIQStats(_ bytes: [UInt8]) -> (meanI: Double, meanQ: Double, rms: Double) {
+    let n = bytes.count / 2
+    guard n > 0 else { return (0, 0, 0) }
+    var sumI = 0.0
+    var sumQ = 0.0
+    var power = 0.0
+    for k in 0..<n {
+        let i = Double(bytes[2 * k]) - 127.5
+        let q = Double(bytes[2 * k + 1]) - 127.5
+        sumI += i
+        sumQ += q
+        power += i * i + q * q
+    }
+    return (sumI / Double(n), sumQ / Double(n), sqrt(power / Double(n)))
+}
+
+/// Computes single-bin Goertzel/DFT power (dB relative to average noise) at `offsetHz`.
+private func carrierSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double) -> Double {
+    let n = min(bytes.count / 2, 16384)
+    guard n >= 1024 else { return 0 }
+    func binPower(_ hz: Double) -> Double {
+        let w = 2.0 * .pi * hz / sampleRate
+        var re = 0.0, im = 0.0
+        for k in 0..<n {
+            let i = Double(bytes[2 * k]) - 127.5
+            let q = Double(bytes[2 * k + 1]) - 127.5
+            let c = cos(w * Double(k))
+            let s = sin(w * Double(k))
+            re += i * c + q * s
+            im += q * c - i * s
+        }
+        return (re * re + im * im) / Double(n * n)
+    }
+    let sig = binPower(offsetHz)
+    let n1 = binPower(offsetHz - 200_000)
+    let n2 = binPower(offsetHz + 200_000)
+    let noise = max(1e-9, 0.5 * (n1 + n2))
+    return 10.0 * log10(max(1e-9, sig) / noise)
+}
+
+func run() throws {
+    let devices = RTLSDRDevice.enumerateDevices()
+    print("SwiftRTLSDR (IOKit) enumerated \(devices.count) device(s):")
+    for d in devices {
+        print(String(format: "  [%d] %@ (VID=0x%04X PID=0x%04X Serial=%@ Loc=0x%08X)",
+                     d.index, d.displayName, d.vendorID, d.productID, d.serial, d.locationID))
+    }
+    guard !devices.isEmpty else {
+        print("No RTL-SDR hardware attached.")
+        return
+    }
+
+    // 1. Native Swift API test: open, probe tuner, tune 88.5 MHz (offset 300 kHz), sync read
+    print("\n--- Phase 1: Native Swift API (Sync Read & FM Carrier Check) ---")
+    let sdr = try RTLSDRDevice(index: 0)
+    defer { sdr.close() }
+    print("Opened: \(sdr.info.displayName), tuner=\(sdr.tunerKind.rawValue)")
+
+    let rate = try sdr.setSampleRate(1_200_000)
+    let freq = try sdr.setCenterFrequency(88_200_000) // 88.5 MHz sits at +300 kHz
+    try sdr.setGainMode(.automatic)
+    try sdr.resetBuffer()
+    print("Tuned center=\(freq) Hz, sampleRate=\(rate) Hz")
+
+    // Discard first 2 settle blocks, measure third
+    _ = try sdr.readSync(count: 32_768)
+    _ = try sdr.readSync(count: 32_768)
+    let fmBlock = try sdr.readSync(count: 65_536)
+    let fmStats = computeIQStats(fmBlock)
+    let fmSNR = carrierSNRdB(fmBlock, sampleRate: Double(rate), offsetHz: 300_000)
+    print(String(format: "FM 88.5 MHz block: %d bytes, mean=(%.2f, %.2f), rms=%.2f, +300kHz SNR=%.1f dB",
+                 fmBlock.count, fmStats.meanI, fmStats.meanQ, fmStats.rms, fmSNR))
+
+    // 2. Async ring streaming throughput test at 2.0 MS/s (1090 MHz ADS-B)
+    print("\n--- Phase 2: Async Bulk Ring (1090 MHz @ 2.0 MS/s, 1.0s) ---")
+    let adsbRate = try sdr.setSampleRate(2_000_000)
+    let adsbFreq = try sdr.setCenterFrequency(1_090_000_000)
+    try sdr.setGainMode(.manual(tenthsDB: 496))
+    try sdr.resetBuffer()
+    print("Tuned center=\(adsbFreq) Hz, sampleRate=\(adsbRate) Hz, manual gain=49.6 dB")
+
+    var totalBytes = 0
+    var callbackCount = 0
+    let t0 = CFAbsoluteTimeGetCurrent()
+    DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+        sdr.cancelAsync()
+    }
+    try sdr.readAsync(bufferCount: 16, bufferLength: 32_768) { _, len in
+        totalBytes += len
+        callbackCount += 1
+    }
+    let dt = CFAbsoluteTimeGetCurrent() - t0
+    let msps = (Double(totalBytes) / 2.0) / dt / 1_000_000.0
+    print(String(format: "Async ring: %d callbacks, %d bytes in %.3fs -> %.3f MS/s (target 2.000 MS/s)",
+                 callbackCount, totalBytes, dt, msps))
+
+    sdr.close()
+
+    // 3. C ABI drop-in compatibility test (rtlsdr_* symbols)
+    print("\n--- Phase 3: C ABI Drop-In Shim (rtlsdr_*) ---")
+    let cCount = rtlsdr_get_device_count()
+    let cName = String(cString: rtlsdr_get_device_name(0))
+    print("rtlsdr_get_device_count() = \(cCount), name = \(cName)")
+
+    var cDev: OpaquePointer?
+    guard rtlsdr_open(&cDev, 0) == 0, let cDev else {
+        throw RTLSDRError.deviceNotFound
+    }
+    defer { _ = rtlsdr_close(cDev) }
+
+    let gainCount = Int(rtlsdr_get_tuner_gains(cDev, nil))
+    var gains = [Int32](repeating: 0, count: max(0, gainCount))
+    _ = rtlsdr_get_tuner_gains(cDev, &gains)
+    print("rtlsdr_get_tuner_type() = \(rtlsdr_get_tuner_type(cDev).rawValue), gains = \(gainCount) steps (\(gains.first ?? 0)..\(gains.last ?? 0))")
+
+    _ = rtlsdr_set_sample_rate(cDev, 1_200_000)
+    _ = rtlsdr_set_center_freq(cDev, 462_350_000)
+    _ = rtlsdr_set_tuner_gain_mode(cDev, 0)
+    _ = rtlsdr_reset_buffer(cDev)
+
+    var cBuf = [UInt8](repeating: 0, count: 32_768)
+    var cRead: Int32 = 0
+    let rc = rtlsdr_read_sync(cDev, &cBuf, Int32(cBuf.count), &cRead)
+    let cStats = computeIQStats(cBuf)
+    print(String(format: "C ABI rtlsdr_read_sync(462.35 MHz): rc=%d read=%d rms=%.2f", rc, cRead, cStats.rms))
+    print("\nALL LIVE HARDWARE PHASES COMPLETED!")
+}
+
+do {
+    try run()
+} catch {
+    fputs("ERROR: \(error.localizedDescription)\n", stderr)
+    exit(1)
+}

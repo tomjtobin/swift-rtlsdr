@@ -1,0 +1,9 @@
+SwiftRTLSDR
+Copyright 2026 Thomas Tobin
+
+This product is licensed under the Apache License, Version 2.0.
+
+Hardware register sequences for the Realtek RTL2832U demodulator and
+Rafael Micro R820T/R820T2/R860/R828D tuners were cross-referenced with
+public vendor documentation and the Apache-2.0 licensed rtlsdr-nusb
+project (https://github.com/bastibl/rtlsdr-nusb).

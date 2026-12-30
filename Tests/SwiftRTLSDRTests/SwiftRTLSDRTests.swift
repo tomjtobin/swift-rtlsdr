@@ -1,0 +1,234 @@
+import XCTest
+@testable import SwiftRTLSDR
+import CRTLSDR
+
+private final class MockUSBTransport: USBTransport {
+    struct ControlOut {
+        let wValue: UInt16
+        let wIndex: UInt16
+        let data: [UInt8]
+    }
+    struct ControlIn {
+        let wValue: UInt16
+        let wIndex: UInt16
+        let length: UInt16
+    }
+
+    var controlOuts: [ControlOut] = []
+    var controlIns: [ControlIn] = []
+    var sysRegisters: [UInt16: UInt8] = [:]
+    var tunerAddress: UInt8 = 0x34
+    var pllLocked = true
+    var closed = false
+    var syncPayload: [UInt8] = Array(repeating: 0x80, count: 1024)
+    var asyncCancelled = false
+
+    func controlOut(wValue: UInt16, wIndex: UInt16, data: [UInt8], timeoutMs: UInt32) throws {
+        controlOuts.append(ControlOut(wValue: wValue, wIndex: wIndex, data: data))
+        if (wIndex & 0xff00) == 0x200, let byte = data.first {
+            sysRegisters[wValue] = byte
+        }
+    }
+
+    func controlIn(wValue: UInt16, wIndex: UInt16, length: UInt16, timeoutMs: UInt32) throws -> [UInt8] {
+        controlIns.append(ControlIn(wValue: wValue, wIndex: wIndex, length: length))
+        // Demod sync readback
+        if wValue == 0x0120 && wIndex == 0x0a {
+            return [0x00]
+        }
+        // SYS register read
+        if wIndex == 0x200 {
+            return [sysRegisters[wValue] ?? 0x00]
+        }
+        // I2C read
+        if wIndex == 0x600 {
+            let addr = UInt8(wValue & 0xff)
+            if addr != tunerAddress {
+                throw RTLSDRError.pipeStalled
+            }
+            if length == 1 {
+                return [0x69] // R82xx chip ID
+            }
+            if length == 3 {
+                let lockByte: UInt8 = pllLocked ? R82xxTuner.reverseBits(0x40) : 0x00
+                return [0x00, 0x00, lockByte]
+            }
+            if length == 5 {
+                // Fine power = 2, cal code = 7 (bit-reversed as R82xx reads MSB-first)
+                let reg4 = R82xxTuner.reverseBits((2 << 4) | 7)
+                return [0x69, 0x00, R82xxTuner.reverseBits(0x40), 0x00, reg4]
+            }
+            return Array(repeating: 0, count: Int(length))
+        }
+        return Array(repeating: 0, count: Int(length))
+    }
+
+    func clearBulkIn() throws {}
+
+    func readBulkSync(into buffer: UnsafeMutablePointer<UInt8>, length: Int, timeoutMs: UInt32) throws -> Int {
+        let n = min(length, syncPayload.count)
+        for i in 0..<n { buffer[i] = syncPayload[i] }
+        return n
+    }
+
+    func readBulkAsync(
+        numBuffers: UInt32,
+        bufferLength: UInt32,
+        callback: @escaping (UnsafePointer<UInt8>, Int) -> Void
+    ) throws {
+        asyncCancelled = false
+        syncPayload.withUnsafeBufferPointer { ptr in
+            if let base = ptr.baseAddress {
+                callback(base, syncPayload.count)
+            }
+        }
+    }
+
+    func cancelAsync() {
+        asyncCancelled = true
+    }
+
+    func close() {
+        closed = true
+    }
+}
+
+final class SwiftRTLSDRTests: XCTestCase {
+    func testSampleRateAndPPMMath() {
+        for rate: UInt32 in [288_000, 1_024_000, 1_200_000, 2_000_000, 2_048_000, 2_400_000, 3_200_000] {
+            let (ratio, actual) = RTL2832Protocol.sampleRateRatio(for: rate)
+            XCTAssertEqual(ratio & 3, 0)
+            XCTAssertGreaterThanOrEqual(actual, rate)
+            XCTAssertLessThan(actual - rate, 2)
+        }
+        // Standard 28.8 MHz / 2.048 MS/s divider == 0x03840000
+        XCTAssertEqual(RTL2832Protocol.sampleRateRatio(for: 2_048_000).ratio, 0x0384_0000)
+
+        for ppm in [-488, -50, -1, 0, 1, 50, 488] {
+            let word = RTL2832Protocol.ppmCorrectionWord(ppm: ppm)
+            let signed = Int16(bitPattern: word << 2) >> 2
+            XCTAssertLessThan(abs(Int64(signed) * 1_000_000 + Int64(ppm) * (1 << 24)), 1_000_000)
+        }
+    }
+
+    func testPLLQuantizationAcrossFullRFRange() throws {
+        for crystal: UInt64 in [28_785_946, 28_800_000, 28_814_054] {
+            var hz: UInt64 = 32_370_000
+            while hz <= 1_769_570_000 {
+                let plan = try R82xxTuner.computePLL(loHz: hz, crystalHz: crystal, fine: 2, powerRef: 2)
+                XCTAssertLessThanOrEqual(plan.actualHz, hz)
+                XCTAssertLessThan(hz - plan.actualHz, 500)
+                XCTAssertLessThanOrEqual(plan.divider, 6)
+                hz += 2_000_000
+            }
+        }
+    }
+
+    func testGainStepsMonotonic() {
+        var prevSum = -1
+        for g in R82xxTuner.standardGainsTenthsDB {
+            let (lna, mixer) = R82xxTuner.gainSteps(tenthsDB: g)
+            XCTAssertLessThanOrEqual(lna, 15)
+            XCTAssertLessThanOrEqual(mixer, 15)
+            let sum = Int(lna) + Int(mixer)
+            XCTAssertGreaterThanOrEqual(sum, prevSum)
+            prevSum = sum
+        }
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).lna, 0)
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).mixer, 0)
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).lna, 15)
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).mixer, 15)
+    }
+
+    func testFullInitTuneGainAndCloseSequence() throws {
+        let mock = MockUSBTransport()
+        let info = RTLSDRDeviceInfo(
+            index: 0,
+            locationID: 0x0014_4200,
+            vendorID: 0x0bda,
+            productID: 0x2838,
+            manufacturer: "Nooelec",
+            product: "NESDR SMArt v5",
+            serial: "82342283"
+        )
+        let dev = try RTLSDRDevice(info: info, transport: mock)
+        XCTAssertEqual(dev.tunerKind, .r820t)
+
+        // Verify clock power-up preceded demod init and I2C gate closed after init
+        let clockIdx = mock.controlOuts.firstIndex { $0.wValue == 0x3000 && $0.data == [0xe8] }
+        let demodIdx = mock.controlOuts.firstIndex { $0.wIndex < 0x20 }
+        XCTAssertNotNil(clockIdx)
+        XCTAssertNotNil(demodIdx)
+        XCTAssertLessThan(clockIdx!, demodIdx!)
+
+        let tuned = try dev.setCenterFrequency(1_090_000_000)
+        XCTAssertLessThan(abs(Int64(tuned) - 1_090_000_000), 1000)
+
+        let rate = try dev.setSampleRate(2_000_000)
+        XCTAssertEqual(rate, 2_000_000)
+
+        try dev.setGainMode(.manual(tenthsDB: 496))
+        try dev.setDigitalAGC(true)
+        try dev.setPPMCorrection(-2)
+        try dev.resetBuffer()
+
+        let samples = try dev.readSync(count: 512)
+        XCTAssertEqual(samples.count, 512)
+
+        var asyncBytes = 0
+        try dev.readAsync(bufferCount: 4, bufferLength: 512) { _, len in
+            asyncBytes += len
+            dev.cancelAsync()
+        }
+        XCTAssertEqual(asyncBytes, 1024)
+        XCTAssertTrue(mock.asyncCancelled)
+
+        dev.close()
+        XCTAssertTrue(mock.closed)
+        XCTAssertThrowsError(try dev.setCenterFrequency(100_000_000))
+    }
+
+    func testBlogV4R828DUpconverterAndNotchPaths() throws {
+        let mock = MockUSBTransport()
+        mock.tunerAddress = 0x74
+        let info = RTLSDRDeviceInfo(
+            index: 0,
+            locationID: 1,
+            vendorID: 0x0bda,
+            productID: 0x2838,
+            manufacturer: "RTLSDRBlog",
+            product: "Blog V4"
+        )
+        let dev = try RTLSDRDevice(info: info, transport: mock)
+        XCTAssertEqual(dev.tunerKind, .r828d)
+
+        // HF frequency uses 28.8 MHz upconverter on Blog V4
+        let hf = try dev.setCenterFrequency(14_074_000)
+        XCTAssertLessThan(abs(Int64(hf) - 14_074_000), 1000)
+
+        // VHF FM band
+        let fm = try dev.setCenterFrequency(88_500_000)
+        XCTAssertLessThan(abs(Int64(fm) - 88_500_000), 1000)
+        dev.close()
+    }
+
+    func testPLLUnlockPropagatesError() throws {
+        let mock = MockUSBTransport()
+        let info = RTLSDRDeviceInfo(index: 0, locationID: 1, vendorID: 0x0bda, productID: 0x2838)
+        let dev = try RTLSDRDevice(info: info, transport: mock)
+        mock.pllLocked = false
+        XCTAssertThrowsError(try dev.setCenterFrequency(100_000_000)) { error in
+            XCTAssertEqual(error as? RTLSDRError, .pllUnlocked)
+        }
+        dev.close()
+    }
+
+    func testCABILinkage() {
+        // Ensure C ABI handles null handles safely
+        XCTAssertEqual(rtlsdr_close(nil), -1)
+        XCTAssertEqual(rtlsdr_set_center_freq(nil, 100_000_000), -1)
+        XCTAssertEqual(rtlsdr_get_center_freq(nil), 0)
+        XCTAssertEqual(rtlsdr_get_sample_rate(nil), 0)
+        XCTAssertEqual(rtlsdr_get_tuner_gains(nil, nil), -1)
+    }
+}

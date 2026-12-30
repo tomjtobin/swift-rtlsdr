@@ -1,0 +1,94 @@
+import Foundation
+
+/// Errors thrown by `SwiftRTLSDR`.
+public enum RTLSDRError: Error, LocalizedError, Equatable, Sendable {
+    case deviceNotFound
+    case accessDenied
+    case disconnected
+    case timeout
+    case pipeStalled
+    case usbIO(code: Int32)
+    case protocolViolation(String)
+    case unsupportedTuner
+    case pllUnlocked
+    case invalidConfiguration(String)
+    case closed
+
+    public var errorDescription: String? {
+        switch self {
+        case .deviceNotFound: return "No compatible RTL-SDR USB device found."
+        case .accessDenied: return "USB access denied (device may be in use by another app or blocked by sandbox)."
+        case .disconnected: return "RTL-SDR device was disconnected."
+        case .timeout: return "USB transfer timed out."
+        case .pipeStalled: return "USB pipe stalled."
+        case .usbIO(let code): return "USB I/O error (\(code))."
+        case .protocolViolation(let msg): return "RTL2832U protocol error: \(msg)"
+        case .unsupportedTuner: return "Unsupported or undetected RTL-SDR tuner chip."
+        case .pllUnlocked: return "Tuner PLL failed to lock on requested frequency."
+        case .invalidConfiguration(let msg): return "Invalid SDR configuration: \(msg)"
+        case .closed: return "RTL-SDR device is closed."
+        }
+    }
+}
+
+/// Attached RTL-SDR USB device descriptor.
+public struct RTLSDRDeviceInfo: Equatable, Hashable, Sendable, Identifiable {
+    public let index: Int
+    public let locationID: UInt32
+    public let vendorID: UInt16
+    public let productID: UInt16
+    public let manufacturer: String
+    public let product: String
+    public let serial: String
+
+    public var id: UInt32 { locationID }
+
+    public var displayName: String {
+        let parts = [manufacturer, product].filter { !$0.isEmpty }
+        if !parts.isEmpty { return parts.joined(separator: " ") }
+        return String(format: "RTL-SDR (%04X:%04X)", vendorID, productID)
+    }
+
+    public var isBlogV4: Bool {
+        manufacturer == "RTLSDRBlog" && product == "Blog V4"
+    }
+
+    public init(
+        index: Int,
+        locationID: UInt32,
+        vendorID: UInt16,
+        productID: UInt16,
+        manufacturer: String = "",
+        product: String = "",
+        serial: String = ""
+    ) {
+        self.index = index
+        self.locationID = locationID
+        self.vendorID = vendorID
+        self.productID = productID
+        self.manufacturer = manufacturer
+        self.product = product
+        self.serial = serial
+    }
+}
+
+/// Supported Rafael Micro silicon tuner families.
+public enum TunerKind: String, Equatable, Sendable {
+    /// R820T / R820T2 / R860-compatible tuner at I2C address `0x34`.
+    case r820t = "R820T/R820T2"
+    /// R828D tuner at I2C address `0x74` (including RTL-SDR Blog V4).
+    case r828d = "R828D"
+}
+
+/// Tuner gain control mode.
+public enum GainMode: Equatable, Sendable {
+    case automatic
+    case manual(tenthsDB: Int)
+}
+
+/// Direct ADC sampling mode (for HF reception below 28.8 MHz on non-upconverter dongles).
+public enum DirectSamplingMode: Int, Equatable, Sendable {
+    case off = 0
+    case iBranch = 1
+    case qBranch = 2
+}
