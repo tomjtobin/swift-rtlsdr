@@ -102,6 +102,21 @@ public func rtlsdr_close(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
     return 0
 }
 
+@_cdecl("rtlsdr_get_usb_strings")
+public func rtlsdr_get_usb_strings(
+    _ devPtr: UnsafeMutableRawPointer?,
+    _ manufact: UnsafeMutablePointer<CChar>?,
+    _ product: UnsafeMutablePointer<CChar>?,
+    _ serial: UnsafeMutablePointer<CChar>?
+) -> Int32 {
+    guard let box = unwrap(devPtr) else { return -1 }
+    let info = box.device.info
+    copyCString(info.manufacturer, into: manufact)
+    copyCString(info.product, into: product)
+    copyCString(info.serial, into: serial)
+    return 0
+}
+
 @_cdecl("rtlsdr_set_center_freq")
 public func rtlsdr_set_center_freq(_ devPtr: UnsafeMutableRawPointer?, _ freq: UInt32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
@@ -170,6 +185,15 @@ public func rtlsdr_set_tuner_gain(_ devPtr: UnsafeMutableRawPointer?, _ gain: In
     }
 }
 
+@_cdecl("rtlsdr_get_tuner_gain")
+public func rtlsdr_get_tuner_gain(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let box = unwrap(devPtr) else { return 0 }
+    switch box.device.gainMode {
+    case .automatic: return 0
+    case .manual(let tenthsDB): return Int32(tenthsDB)
+    }
+}
+
 @_cdecl("rtlsdr_set_tuner_gain_mode")
 public func rtlsdr_set_tuner_gain_mode(_ devPtr: UnsafeMutableRawPointer?, _ manual: Int32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
@@ -224,6 +248,19 @@ public func rtlsdr_set_direct_sampling(_ devPtr: UnsafeMutableRawPointer?, _ on:
     } catch {
         return -1
     }
+}
+
+@_cdecl("rtlsdr_set_offset_tuning")
+public func rtlsdr_set_offset_tuning(_ devPtr: UnsafeMutableRawPointer?, _ on: Int32) -> Int32 {
+    guard unwrap(devPtr) != nil else { return -1 }
+    // Rafael Micro R820T/R820T2/R860/R828D are low-IF tuners; offset tuning is unsupported (-2).
+    return -2
+}
+
+@_cdecl("rtlsdr_get_offset_tuning")
+public func rtlsdr_get_offset_tuning(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
+    guard unwrap(devPtr) != nil else { return -1 }
+    return 0
 }
 
 @_cdecl("rtlsdr_set_bias_tee")

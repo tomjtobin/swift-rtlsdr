@@ -27,6 +27,7 @@ int rtlsdr_get_device_usb_strings(uint32_t index, char *manufact, char *product,
 
 int rtlsdr_open(rtlsdr_dev_t **dev, uint32_t index);
 int rtlsdr_close(rtlsdr_dev_t *dev);
+int rtlsdr_get_usb_strings(rtlsdr_dev_t *dev, char *manufact, char *product, char *serial);
 
 int rtlsdr_set_center_freq(rtlsdr_dev_t *dev, uint32_t freq);
 uint32_t rtlsdr_get_center_freq(rtlsdr_dev_t *dev);
@@ -37,6 +38,7 @@ int rtlsdr_get_freq_correction(rtlsdr_dev_t *dev);
 enum rtlsdr_tuner rtlsdr_get_tuner_type(rtlsdr_dev_t *dev);
 int rtlsdr_get_tuner_gains(rtlsdr_dev_t *dev, int *gains);
 int rtlsdr_set_tuner_gain(rtlsdr_dev_t *dev, int gain);
+int rtlsdr_get_tuner_gain(rtlsdr_dev_t *dev);
 int rtlsdr_set_tuner_gain_mode(rtlsdr_dev_t *dev, int manual);
 
 int rtlsdr_set_sample_rate(rtlsdr_dev_t *dev, uint32_t rate);
@@ -44,6 +46,8 @@ uint32_t rtlsdr_get_sample_rate(rtlsdr_dev_t *dev);
 
 int rtlsdr_set_agc_mode(rtlsdr_dev_t *dev, int on);
 int rtlsdr_set_direct_sampling(rtlsdr_dev_t *dev, int on);
+int rtlsdr_set_offset_tuning(rtlsdr_dev_t *dev, int on);
+int rtlsdr_get_offset_tuning(rtlsdr_dev_t *dev);
 int rtlsdr_set_bias_tee(rtlsdr_dev_t *dev, int on);
 
 int rtlsdr_reset_buffer(rtlsdr_dev_t *dev);

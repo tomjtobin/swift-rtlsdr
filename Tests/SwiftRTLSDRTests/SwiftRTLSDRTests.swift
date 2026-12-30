@@ -226,9 +226,13 @@ final class SwiftRTLSDRTests: XCTestCase {
     func testCABILinkage() {
         // Ensure C ABI handles null handles safely
         XCTAssertEqual(rtlsdr_close(nil), -1)
+        XCTAssertEqual(rtlsdr_get_usb_strings(nil, nil, nil, nil), -1)
         XCTAssertEqual(rtlsdr_set_center_freq(nil, 100_000_000), -1)
         XCTAssertEqual(rtlsdr_get_center_freq(nil), 0)
         XCTAssertEqual(rtlsdr_get_sample_rate(nil), 0)
         XCTAssertEqual(rtlsdr_get_tuner_gains(nil, nil), -1)
+        XCTAssertEqual(rtlsdr_get_tuner_gain(nil), 0)
+        XCTAssertEqual(rtlsdr_set_offset_tuning(nil, 1), -1)
+        XCTAssertEqual(rtlsdr_get_offset_tuning(nil), -1)
     }
 }
