@@ -122,18 +122,45 @@ final class SwiftRTLSDRTests: XCTestCase {
                 hz += 2_000_000
             }
         }
+        // Regression: 1090 MHz (div == 0) with fine == 3 (> powerRef == 2) must clamp to divider 0, not throw
+        let adsbPlan = try R82xxTuner.computePLL(loHz: 1_093_570_000, crystalHz: 28_800_000, fine: 3, powerRef: 2)
+        XCTAssertEqual(adsbPlan.divider, 0)
+        XCTAssertLessThan(abs(Int64(adsbPlan.actualHz) - 1_093_570_000), 500)
     }
 
-    func testGainStepsMonotonic() {
-        var prevSum = -1
+    func testDynamicIFBandwidthSelection() {
+        let wide = R82xxTuner.bandwidthConfig(for: 2_400_000, calCode: 7)
+        let adsb = R82xxTuner.bandwidthConfig(for: 2_000_000, calCode: 7)
+        let fm   = R82xxTuner.bandwidthConfig(for: 1_200_000, calCode: 7)
+        let ais  = R82xxTuner.bandwidthConfig(for: 288_000, calCode: 7)
+        XCTAssertEqual(wide.reg0b, 0x0f)
+        XCTAssertEqual(wide.filtCode, 0x00)
+        XCTAssertEqual(adsb.reg0b, 0x0f)
+        XCTAssertLessThanOrEqual(adsb.filtCode, 0x04)
+        XCTAssertEqual(fm.reg0b, 0x6b)
+        XCTAssertEqual(fm.filtCode, 7)
+        XCTAssertEqual(ais.reg0b, 0x68)
+        XCTAssertEqual(ais.filtCode, 0x0f)
+    }
+
+    func testGainStepsLNAFirstAndMonotonic() {
+        var prevLNA: UInt8 = 0
+        var prevMix: UInt8 = 0
         for g in R82xxTuner.standardGainsTenthsDB {
             let (lna, mixer) = R82xxTuner.gainSteps(tenthsDB: g)
             XCTAssertLessThanOrEqual(lna, 15)
             XCTAssertLessThanOrEqual(mixer, 15)
-            let sum = Int(lna) + Int(mixer)
-            XCTAssertGreaterThanOrEqual(sum, prevSum)
-            prevSum = sum
+            XCTAssertGreaterThanOrEqual(lna, prevLNA)
+            XCTAssertGreaterThanOrEqual(mixer, prevMix)
+            // Mixer must stay 0 until LNA reaches max (15) for lowest noise figure
+            if mixer > 0 { XCTAssertEqual(lna, 15) }
+            prevLNA = lna
+            prevMix = mixer
         }
+        // ~80% manual gain (~40.2 dB, e.g. AIS) maximizes LNA before raising mixer
+        let aisGain = R82xxTuner.gainSteps(tenthsDB: 402)
+        XCTAssertEqual(aisGain.lna, 15)
+        XCTAssertLessThanOrEqual(aisGain.mixer, 4)
         XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).lna, 0)
         XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).mixer, 0)
         XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).lna, 15)
@@ -234,5 +261,6 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertEqual(rtlsdr_get_tuner_gain(nil), 0)
         XCTAssertEqual(rtlsdr_set_offset_tuning(nil, 1), -1)
         XCTAssertEqual(rtlsdr_get_offset_tuning(nil), -1)
+        XCTAssertEqual(rtlsdr_set_tuner_bandwidth(nil, 2_000_000), -1)
     }
 }

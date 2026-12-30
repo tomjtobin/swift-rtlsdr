@@ -40,6 +40,7 @@ int rtlsdr_get_tuner_gains(rtlsdr_dev_t *dev, int *gains);
 int rtlsdr_set_tuner_gain(rtlsdr_dev_t *dev, int gain);
 int rtlsdr_get_tuner_gain(rtlsdr_dev_t *dev);
 int rtlsdr_set_tuner_gain_mode(rtlsdr_dev_t *dev, int manual);
+int rtlsdr_set_tuner_bandwidth(rtlsdr_dev_t *dev, uint32_t bw);
 
 int rtlsdr_set_sample_rate(rtlsdr_dev_t *dev, uint32_t rate);
 uint32_t rtlsdr_get_sample_rate(rtlsdr_dev_t *dev);

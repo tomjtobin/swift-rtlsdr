@@ -12,6 +12,7 @@ public final class RTLSDRDevice {
     public private(set) var tunerKind: TunerKind = .r820t
     public private(set) var centerFrequencyHz: UInt64 = 100_000_000
     public private(set) var sampleRateHz: UInt32 = 2_048_000
+    public private(set) var tunerBandwidthHz: UInt32 = 0 // 0 = automatic (tracks sample rate)
     public private(set) var ppmCorrection: Int = 0
     public private(set) var gainMode: GainMode = .automatic
     public private(set) var digitalAGCEnabled: Bool = false
@@ -80,7 +81,7 @@ public final class RTLSDRDevice {
             try tuner.setGain(using: com, mode: .automatic)
         }
         try applySampleRateLocked(sampleRateHz)
-        try applyIFLocked(ifHz: RTL2832Protocol.defaultIFHz)
+        try applyIFLocked(ifHz: tuner.ifHz)
         try com.softResetDemod()
     }
 
@@ -110,6 +111,16 @@ public final class RTLSDRDevice {
         try com.demodWrite(page: 1, reg: 0xa1, value: UInt16(ratio & 0xffff), width: 2)
         try com.softResetDemod()
         self.sampleRateHz = actual
+        if tunerBandwidthHz == 0 && directSampling == .off {
+            try applyTunerBandwidthLocked(actual)
+        }
+    }
+
+    private func applyTunerBandwidthLocked(_ bwHz: UInt32) throws {
+        let effectiveIF = try com.withI2CGate {
+            try tuner.setBandwidth(using: com, bandwidthHz: bwHz)
+        }
+        try applyIFLocked(ifHz: effectiveIF)
     }
 
     private func applyIFLocked(ifHz: UInt64) throws {
@@ -146,9 +157,19 @@ public final class RTLSDRDevice {
             let actual = try com.withI2CGate {
                 try tuner.tune(using: com, rfHz: hz)
             }
-            try applyIFLocked(ifHz: RTL2832Protocol.defaultIFHz)
+            try applyIFLocked(ifHz: tuner.ifHz)
             self.centerFrequencyHz = actual
             return actual
+        }
+    }
+
+    /// Sets the tuner IF filter bandwidth in Hz, or `0` for automatic tracking of `sampleRateHz`.
+    public func setTunerBandwidth(_ hz: UInt32) throws {
+        try withOpenLock {
+            self.tunerBandwidthHz = hz
+            guard directSampling == .off else { return }
+            let target = hz == 0 ? sampleRateHz : hz
+            try applyTunerBandwidthLocked(target)
         }
     }
 

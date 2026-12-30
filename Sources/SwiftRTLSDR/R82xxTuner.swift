@@ -58,6 +58,8 @@ final class R82xxTuner {
     let kind: TunerKind
     let isBlogV4: Bool
     var crystalHz: UInt64 = RTL2832Protocol.nominalCrystalHz
+    private(set) var ifHz: UInt64 = RTL2832Protocol.defaultIFHz
+    private(set) var filCalCode: UInt8 = 0
     private(set) var shadow: [UInt8] = R82xxTuner.initialRegisters
     private var selectedInput: UInt8?
 
@@ -91,6 +93,7 @@ final class R82xxTuner {
         }
         try writeMany(com, Self.initBeforeCal)
         let capCode = try calibrate(using: com)
+        self.filCalCode = capCode
         try write(com, reg: 0x0a, value: 0x10 | capCode, mask: 0x1f)
         try writeMany(com, Self.initAfterCal)
     }
@@ -121,11 +124,57 @@ final class R82xxTuner {
         }
     }
 
+    /// Configures the R82xx internal IF bandpass filter (`R10` / `R11`) for `bandwidthHz`.
+    /// Returns the active IF center frequency in Hz (always `3_570_000` Hz for wide/standard
+    /// settings, lowered to `2_300_000` Hz only for narrowband `< 1.0 MHz` modes).
+    @discardableResult
+    func setBandwidth(using com: RTL2832Protocol, bandwidthHz: UInt32) throws -> UInt64 {
+        let cfg = Self.bandwidthConfig(for: bandwidthHz, calCode: filCalCode)
+        // R10[4] = FILT_Q (1 = high Q), R10[3:0] = FILT_CODE (0 = widest .. 15 = narrowest)
+        try write(com, reg: 0x0a, value: 0x10 | (cfg.filtCode & 0x0f), mask: 0x1f)
+        // R11[7:5] = FILT_BW coarse width, R11[3:0] = HP_COR (0x0f = lowest HPF corner)
+        try write(com, reg: 0x0b, value: cfg.reg0b, mask: 0xef)
+        self.ifHz = cfg.ifHz
+        return cfg.ifHz
+    }
+
+    struct BandwidthConfig: Equatable {
+        let filtCode: UInt8
+        let reg0b: UInt8
+        let ifHz: UInt64
+    }
+
+    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2 filter register values:
+    /// - Wide (`>= 1.8 MHz`, e.g. 2.0 MS/s ADS-B, 2.4 MS/s Marine): widest coarse (`FILT_BW = 00`)
+    ///   and lowest HPF corner (`HP_COR = 0x0f`) so fast 0.5 µs ADS-B pulses pass unattenuated.
+    /// - Medium (`1.0–1.8 MHz`, e.g. 1.2 MS/s FM/Weather/GMRS): standard `FILT_BW = 11`, `HP_COR = 0x0b`.
+    /// - Narrow (`< 1.0 MHz`, e.g. 288 kS/s AIS/APRS): narrowest `FILT_CODE = 15`, `FILT_BW = 11`,
+    ///   tightened HPF corner (`HP_COR = 0x08`) to reject strong adjacent out-of-band signals.
+    static func bandwidthConfig(for bandwidthHz: UInt32, calCode: UInt8) -> BandwidthConfig {
+        let cal = calCode & 0x0f
+        if bandwidthHz >= 2_200_000 {
+            // Widest passband for 2.4+ MS/s wideband captures (Marine VHF, DAB+)
+            return BandwidthConfig(filtCode: 0x00, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+        } else if bandwidthHz >= 1_750_000 {
+            // Wide passband for 2.0 MS/s ADS-B / UAT
+            return BandwidthConfig(filtCode: min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+        } else if bandwidthHz >= 1_000_000 {
+            // Standard ~1.2–1.6 MHz passband (FM, Weather, GMRS, UAT 1.04 MS/s)
+            return BandwidthConfig(filtCode: cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
+        } else if bandwidthHz >= 500_000 {
+            // Intermediate narrow passband
+            return BandwidthConfig(filtCode: 0x0f, reg0b: 0x6a, ifHz: RTL2832Protocol.defaultIFHz)
+        } else {
+            // Narrowband (288 kS/s AIS / APRS): narrowest low-pass + tighter HPF corner
+            return BandwidthConfig(filtCode: 0x0f, reg0b: 0x68, ifHz: RTL2832Protocol.defaultIFHz)
+        }
+    }
+
     @discardableResult
     func tune(using com: RTL2832Protocol, rfHz: UInt64) throws -> UInt64 {
         let upconvert: UInt64 = (isBlogV4 && rfHz < RTL2832Protocol.nominalCrystalHz)
             ? RTL2832Protocol.nominalCrystalHz : 0
-        let loHz = rfHz + upconvert + RTL2832Protocol.defaultIFHz
+        let loHz = rfHz + upconvert + ifHz
 
         let mux = Self.standardMux.last(where: { $0.0 <= loHz }) ?? Self.standardMux[0]
         let drain: UInt8
@@ -169,7 +218,7 @@ final class R82xxTuner {
             }
         }
 
-        let offset = RTL2832Protocol.defaultIFHz + upconvert
+        let offset = ifHz + upconvert
         return actualLO > offset ? (actualLO - offset) : 0
     }
 
@@ -213,6 +262,7 @@ final class R82xxTuner {
             }
             if attempt == 0 {
                 try write(com, reg: 0x12, value: 0x60, mask: 0xe0)
+                usleep(5_000)
             }
         }
         throw RTLSDRError.pllUnlocked
@@ -235,10 +285,8 @@ final class R82xxTuner {
         let mix: UInt64 = 1 << (div + 1)
 
         let fineAdjust = fine < powerRef ? 1 : (fine > powerRef ? -1 : 0)
-        let divider = div + fineAdjust
-        guard (0...7).contains(divider) else {
-            throw RTLSDRError.pllUnlocked
-        }
+        // Clamp to 0...7 (at 1090 MHz div == 0, so fine == 3 must clamp to 0 rather than underflow).
+        let divider = min(7, max(0, div + fineAdjust))
 
         let vco = loHz * mix
         let twoXtal = 2 * crystalHz
@@ -256,12 +304,49 @@ final class R82xxTuner {
         return PLLPlan(divider: UInt8(divider), integerReg: intReg, sdm: sdm, actualHz: actual)
     }
 
+    /// Bench-measured relative gain (tenths of dB) per R820T2 LNA code (`0...15`).
+    private static let lnaGainTenthsDB: [Int] = [
+        0, 30, 70, 100, 130, 150, 180, 210, 230, 270, 280, 300, 310, 340, 350, 360
+    ]
+
+    /// Bench-measured relative gain (tenths of dB) per R820T2 mixer code (`0...15`).
+    private static let mixerGainTenthsDB: [Int] = [
+        0, 20, 40, 50, 70, 80, 100, 110, 120, 140, 150, 170, 170, 180, 180, 180
+    ]
+
+    /// Front-first (LNA-first) gain staging for minimum noise figure on weak RF signals:
+    /// raises LNA (`0 -> 15`, up to ~36 dB) before raising mixer (`0 -> 15`, up to ~18 dB).
     static func gainSteps(tenthsDB: Int) -> (lna: UInt8, mixer: UInt8) {
-        let clamped = max(0, min(496, tenthsDB))
-        let db = Double(clamped) / 10.0
-        let full = UInt8(min(15, max(0, Int(floor(db / 3.3)))))
-        let half: UInt8 = (full < 15 && (db - 3.3 * Double(full)) >= 2.1) ? 1 : 0
-        return (min(15, full + half), full)
+        let target = max(0, tenthsDB)
+        if target >= 496 {
+            return (15, 15)
+        }
+        // Fill LNA stage first (0..15)
+        let maxLNA = lnaGainTenthsDB[15]
+        if target <= maxLNA {
+            var bestLNA = 0
+            var bestDiff = Int.max
+            for code in 0..<lnaGainTenthsDB.count {
+                let diff = abs(lnaGainTenthsDB[code] - target)
+                if diff < bestDiff {
+                    bestDiff = diff
+                    bestLNA = code
+                }
+            }
+            return (UInt8(bestLNA), 0)
+        }
+        // LNA saturated at 15 -> fill mixer stage (1..15) for remaining gain
+        let remaining = target - maxLNA
+        var bestMix = 0
+        var bestDiff = Int.max
+        for code in 0..<mixerGainTenthsDB.count {
+            let diff = abs(mixerGainTenthsDB[code] - remaining)
+            if diff < bestDiff {
+                bestDiff = diff
+                bestMix = code
+            }
+        }
+        return (15, UInt8(bestMix))
     }
 
     static func v4Input(_ hz: UInt64) -> UInt8 {

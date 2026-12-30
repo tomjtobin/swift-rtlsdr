@@ -210,6 +210,17 @@ public func rtlsdr_set_tuner_gain_mode(_ devPtr: UnsafeMutableRawPointer?, _ man
     }
 }
 
+@_cdecl("rtlsdr_set_tuner_bandwidth")
+public func rtlsdr_set_tuner_bandwidth(_ devPtr: UnsafeMutableRawPointer?, _ bw: UInt32) -> Int32 {
+    guard let box = unwrap(devPtr) else { return -1 }
+    do {
+        try box.device.setTunerBandwidth(bw)
+        return 0
+    } catch {
+        return -1
+    }
+}
+
 @_cdecl("rtlsdr_set_sample_rate")
 public func rtlsdr_set_sample_rate(_ devPtr: UnsafeMutableRawPointer?, _ rate: UInt32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
