@@ -152,10 +152,14 @@ struct RTL2832Protocol {
         return UInt16(bitPattern: Int16(truncatingIfNeeded: (-q) & 0x3fff))
     }
 
+    /// Computes the 28-bit RTL2832U resampler register value (`0x0fff_fffc` mask) and actual achieved sample rate.
+    /// For low sample rates (225–300 kS/s), bit 27 (`0x0800_0000`) is mirrored by hardware into bit 28
+    /// (`realRatio = ratio | ((ratio & 0x0800_0000) << 1)`), so `0x9f` must receive `0x0900` (not `0x1900`) for 288 kS/s.
     static func sampleRateRatio(for rateHz: UInt32) -> (ratio: UInt32, actualHz: UInt32) {
         let raw = (nominalCrystalHz << 22) / UInt64(rateHz)
-        let ratio = UInt32(truncatingIfNeeded: raw) & 0x1fff_fffc
-        let actual = UInt32((nominalCrystalHz << 22) / UInt64(ratio))
+        let ratio = UInt32(truncatingIfNeeded: raw) & 0x0fff_fffc
+        let realRatio = UInt64(ratio) | ((UInt64(ratio) & 0x0800_0000) << 1)
+        let actual = UInt32((nominalCrystalHz << 22) / realRatio)
         return (ratio, actual)
     }
 

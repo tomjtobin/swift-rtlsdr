@@ -167,29 +167,23 @@ final class R82xxTuner {
         let ifHz: UInt64
     }
 
-    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2 filter register values:
-    /// - Wide (`>= 1.8 MHz`, e.g. 2.0 MS/s ADS-B, 2.4 MS/s Marine): widest coarse (`FILT_BW = 00`)
+    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2 filter register values at `IF = 3.570 MHz`:
+    /// - Wide (`>= 1.75 MHz`, e.g. 2.0–2.4 MS/s ADS-B / UAT / Marine / DAB): widest coarse (`FILT_BW = 00`)
     ///   and lowest HPF corner (`HP_COR = 0x0f`) so fast 0.5 µs ADS-B pulses pass unattenuated.
-    /// - Medium (`1.0–1.8 MHz`, e.g. 1.2 MS/s FM/Weather/GMRS): standard `FILT_BW = 11`, `HP_COR = 0x0b`.
-    /// - Narrow (`< 1.0 MHz`, e.g. 288 kS/s AIS/APRS): narrowest `FILT_CODE = 15`, `FILT_BW = 11`,
-    ///   tightened HPF corner (`HP_COR = 0x08`) to reject strong adjacent out-of-band signals.
+    /// - Standard / narrow (`< 1.75 MHz`, e.g. 1.2 MS/s FM / GMRS / Weather and 288 kS/s AIS / APRS):
+    ///   calibrated `FILT_CODE = calCode` with `R11 = 0x6b` (`FILT_BW = 11`, `HP_COR = 0x0b`), keeping
+    ///   3.570 MHz centered cleanly in the passband while the RTL2832U decimation FIR narrows to `±fs/2`.
     static func bandwidthConfig(for bandwidthHz: UInt32, calCode: UInt8) -> BandwidthConfig {
         let cal = calCode & 0x0f
         if bandwidthHz >= 2_200_000 {
-            // Widest passband for 2.4+ MS/s wideband captures (Marine VHF, DAB+)
+            // Widest passband for 2.4+ MS/s wideband captures (ADS-B 2.4, Marine VHF, DAB+)
             return BandwidthConfig(filtCode: 0x00, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
         } else if bandwidthHz >= 1_750_000 {
             // Wide passband for 2.0 MS/s ADS-B / UAT
             return BandwidthConfig(filtCode: min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
-        } else if bandwidthHz >= 1_000_000 {
-            // Standard ~1.2–1.6 MHz passband (FM, Weather, GMRS, UAT 1.04 MS/s)
-            return BandwidthConfig(filtCode: cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
-        } else if bandwidthHz >= 500_000 {
-            // Intermediate narrow passband
-            return BandwidthConfig(filtCode: 0x0f, reg0b: 0x6a, ifHz: RTL2832Protocol.defaultIFHz)
         } else {
-            // Narrowband (288 kS/s AIS / APRS): narrowest low-pass + tighter HPF corner
-            return BandwidthConfig(filtCode: 0x0f, reg0b: 0x68, ifHz: RTL2832Protocol.defaultIFHz)
+            // Standard calibrated passband centered on 3.570 MHz (FM, Weather, GMRS, AIS, APRS)
+            return BandwidthConfig(filtCode: cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
         }
     }
 

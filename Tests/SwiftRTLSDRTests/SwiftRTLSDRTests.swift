@@ -103,6 +103,10 @@ final class SwiftRTLSDRTests: XCTestCase {
         }
         // Standard 28.8 MHz / 2.048 MS/s divider == 0x03840000
         XCTAssertEqual(RTL2832Protocol.sampleRateRatio(for: 2_048_000).ratio, 0x0384_0000)
+        // Low-rate 288 kS/s (AIS / APRS): hardware mirrors bit 27 -> bit 28, so reg 0x9f gets 0x0900 (not 0x1900)
+        let low = RTL2832Protocol.sampleRateRatio(for: 288_000)
+        XCTAssertEqual(low.ratio, 0x0900_0000)
+        XCTAssertEqual(low.actualHz, 288_000)
 
         for ppm in [-488, -50, -1, 0, 1, 50, 488] {
             let word = RTL2832Protocol.ppmCorrectionWord(ppm: ppm)
@@ -139,8 +143,9 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertLessThanOrEqual(adsb.filtCode, 0x04)
         XCTAssertEqual(fm.reg0b, 0x6b)
         XCTAssertEqual(fm.filtCode, 7)
-        XCTAssertEqual(ais.reg0b, 0x68)
-        XCTAssertEqual(ais.filtCode, 0x0f)
+        XCTAssertEqual(ais.reg0b, 0x6b)
+        XCTAssertEqual(ais.filtCode, 7)
+        XCTAssertEqual(ais.ifHz, RTL2832Protocol.defaultIFHz)
     }
 
     func testGainStepsLNAFirstAndMonotonic() {

@@ -7,6 +7,7 @@ public final class RTLSDRDevice {
     private let com: RTL2832Protocol
     private var tuner: R82xxTuner!
     private var isOpen = true
+    private var hasTunedFrequency = false
 
     public let info: RTLSDRDeviceInfo
     public private(set) var tunerKind: TunerKind = .r820t
@@ -118,8 +119,15 @@ public final class RTLSDRDevice {
     }
 
     private func applyTunerBandwidthLocked(_ bwHz: UInt32) throws {
+        let previousIF = tuner.ifHz
         let effectiveIF = try com.withI2CGate {
-            try tuner.setBandwidth(using: com, bandwidthHz: bwHz)
+            let nextIF = try tuner.setBandwidth(using: com, bandwidthHz: bwHz)
+            // Keep LO aligned with rfHz + ifHz if IF shifted after setCenterFrequency was already called.
+            if nextIF != previousIF && hasTunedFrequency {
+                let actual = try tuner.tune(using: com, rfHz: centerFrequencyHz)
+                self.centerFrequencyHz = actual
+            }
+            return nextIF
         }
         try applyIFLocked(ifHz: effectiveIF)
     }
@@ -160,6 +168,7 @@ public final class RTLSDRDevice {
             }
             try applyIFLocked(ifHz: tuner.ifHz)
             self.centerFrequencyHz = actual
+            self.hasTunedFrequency = true
             return actual
         }
     }

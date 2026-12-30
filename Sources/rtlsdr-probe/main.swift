@@ -18,8 +18,8 @@ private func computeIQStats(_ bytes: [UInt8]) -> (meanI: Double, meanQ: Double, 
     return (sumI / Double(n), sumQ / Double(n), sqrt(power / Double(n)))
 }
 
-/// Computes single-bin Goertzel/DFT power (dB relative to average noise) at `offsetHz`.
-private func carrierSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double) -> Double {
+/// Computes single-bin Goertzel/DFT power (dB relative to nearby noise bins) at `offsetHz`.
+private func carrierSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double, noiseDeltaHz: Double = 200_000) -> Double {
     let n = min(bytes.count / 2, 16384)
     guard n >= 1024 else { return 0 }
     func binPower(_ hz: Double) -> Double {
@@ -36,8 +36,8 @@ private func carrierSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double
         return (re * re + im * im) / Double(n * n)
     }
     let sig = binPower(offsetHz)
-    let n1 = binPower(offsetHz - 200_000)
-    let n2 = binPower(offsetHz + 200_000)
+    let n1 = binPower(offsetHz - noiseDeltaHz)
+    let n2 = binPower(offsetHz + noiseDeltaHz)
     let noise = max(1e-9, 0.5 * (n1 + n2))
     return 10.0 * log10(max(1e-9, sig) / noise)
 }
@@ -127,6 +127,27 @@ func run() throws {
     let rc = rtlsdr_read_sync(cDev, &cBuf, Int32(cBuf.count), &cRead)
     let cStats = computeIQStats(cBuf)
     print(String(format: "C ABI rtlsdr_read_sync(462.35 MHz): rc=%d read=%d rms=%.2f", rc, cRead, cStats.rms))
+
+    // 4. Live 162.400 MHz NOAA Weather comparison: 1.2 MS/s vs 288 kS/s (AIS/APRS rate)
+    print("\n--- Phase 4: 162.400 MHz NOAA Weather (1.2 MS/s vs 288 kS/s SNR) ---")
+    for (label, sr, off): (String, UInt32, Double) in [
+        ("1.2 MS/s", 1_200_000, 100_000),
+        ("288 kS/s",   288_000,  50_000)
+    ] {
+        _ = rtlsdr_set_sample_rate(cDev, sr)
+        _ = rtlsdr_set_center_freq(cDev, UInt32(162_400_000 - Int(off)))
+        _ = rtlsdr_set_tuner_gain_mode(cDev, 0)
+        _ = rtlsdr_reset_buffer(cDev)
+        var tmp = [UInt8](repeating: 0, count: 65_536)
+        var nr: Int32 = 0
+        _ = rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr)
+        _ = rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr)
+        let st = computeIQStats(tmp)
+        let snr = carrierSNRdB(tmp, sampleRate: Double(sr), offsetHz: off, noiseDeltaHz: 12_500)
+        print(String(format: "  %@: actualRate=%u Hz, rms=%.2f, 162.400 MHz SNR=%.1f dB",
+                     label, rtlsdr_get_sample_rate(cDev), st.rms, snr))
+    }
+
     print("\nALL LIVE HARDWARE PHASES COMPLETED!")
 }
 
