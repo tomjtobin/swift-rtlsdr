@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-dir=$(swift build -c release --show-bin-path)
+dir="$PWD/.build/release"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 header=Sources/CRTLSDR/include

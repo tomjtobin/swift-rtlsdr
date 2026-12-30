@@ -167,6 +167,6 @@ do {
         try run()
     }
 } catch {
-    fputs("ERROR: \(error.localizedDescription)\n", stderr)
+    FileHandle.standardError.write(Data("ERROR: \(error.localizedDescription)\n".utf8))
     exit(1)
 }

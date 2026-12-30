@@ -52,7 +52,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SwiftRTLSDRTests",
-            dependencies: ["SwiftRTLSDR", "CRTLSDR", "CRTLSDRShim"]
+            dependencies: ["SwiftRTLSDR", "CRTLSDRShim"]
         )
     ]
 )

@@ -1,7 +1,7 @@
 import XCTest
 @testable import SwiftRTLSDR
-import CRTLSDR
-@testable import func CRTLSDRShim.registerDevice
+// Exercise Swift shim entry points here. The C and C++ clients test the public header.
+@testable import CRTLSDRShim
 
 private final class MockUSBTransport: USBTransport {
     struct ControlOut {
@@ -213,7 +213,7 @@ final class SwiftRTLSDRTests: XCTestCase {
 
     func testCompatibilityGainAPI() throws {
         let dev = try device(MockUSBTransport())
-        let handle = OpaquePointer(registerDevice(dev))
+        let handle = registerDevice(dev)
         defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
         XCTAssertEqual(rtlsdr_get_tuner_gains(handle, nil), 29)
         var gains = [Int32](repeating: -1, count: 30)
@@ -319,7 +319,7 @@ final class SwiftRTLSDRTests: XCTestCase {
         dev.close()
     }
 
-    func testCABILinkage() {
+    func testShimRejectsNullHandles() {
         // Ensure C ABI handles null handles safely
         XCTAssertEqual(rtlsdr_close(nil), -1)
         XCTAssertEqual(rtlsdr_get_usb_strings(nil, nil, nil, nil), -1)

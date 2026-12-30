@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 app="$tmp/SwiftRTLSDRProbe.app"
 mkdir -p "$app/Contents/MacOS"
-cp "$(swift build -c release --show-bin-path)/rtlsdr-probe" "$app/Contents/MacOS/SwiftRTLSDRProbe"
+cp ".build/release/rtlsdr-probe" "$app/Contents/MacOS/SwiftRTLSDRProbe"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
