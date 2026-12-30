@@ -8,6 +8,14 @@ static void close_callback(unsigned char *bytes, uint32_t length, void *context)
 }
 
 int main(int argc, char **argv) {
+    uint8_t iq[] = {0, 127, 128, 255};
+    uint32_t rails = 0;
+    double rms = 0;
+    assert(swift_rtlsdr_measure(iq, sizeof iq, &rms, &rails) == 255);
+    assert(rails == 2 && rms > 90 && rms < 91);
+    assert(swift_rtlsdr_set_if_profile(NULL, 2000000) == -1);
+    assert(swift_rtlsdr_get_if(NULL) == 0);
+    assert(swift_rtlsdr_get_stages(NULL, NULL, NULL, NULL) == -1);
     assert(rtlsdr_get_index_by_serial(NULL) == -1);
     assert(rtlsdr_close(NULL) == -1);
     assert(rtlsdr_get_direct_sampling(NULL) == -1);

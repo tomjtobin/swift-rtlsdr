@@ -13,9 +13,53 @@ If your receiver code already calls `rtlsdr_*` functions, the optional [C interf
   - Rafael Micro **R828D** (including RTL-SDR Blog V4 HF upconverter & notch filter switching)
 - **Features:** Frequency tuning, sample rate control (`225,001–300,000 S/s` and `900,001–3,200,000 S/s`), dynamic IF bandwidth (`setTunerBandwidth`), automatic and LNA-first manual gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
 
-### HD Radio reception
+### IF and tuner bandwidth
 
-With an R820T-family tuner, set the sample rate to 1,488,375 S/s and leave tuner bandwidth on automatic for NRSC-5 CU8 input. This selects a 2 MHz intermediate frequency and filter settings tested on the Nooelec SMArt v5. An explicit bandwidth of 1,488,375 Hz selects the same profile. Other bandwidths and R828D boards retain their existing filters. See [HD reception results](RELEASE.md#hd-radio-reception).
+Leave tuner bandwidth on automatic to follow the sample rate. An explicit bandwidth overrides the rate until you call `setTunerBandwidth(0)`. For R820T-family tuners the driver chooses a filter and intermediate frequency (IF) together, based on the window you request.
+
+| Requested bandwidth | IF | Examples at automatic bandwidth |
+| --- | ---: | --- |
+| Below 600 kHz | 2.30 MHz | AIS and APRS at 288 kS/s |
+| 600 kHz to below 1.40 MHz | 3.57 MHz | FM scan, weather and GMRS at 1.2 MS/s |
+| 1.40 through 1.50 MHz | 2.00 MHz | HD Radio and FM playback at 1,488,375 S/s |
+| Above 1.50 MHz | 3.57 MHz | DAB at 2.048 MS/s, UAT at 2,083,334 S/s, marine and ADS-B at 2.4 MS/s |
+
+These are hardware presets, not measured bandwidth guarantees. The R828D retains its previous settings. Direct sampling bypasses the tuner. See [live IF comparisons](RELEASE.md#if-selection-experiments) for limitations. Run `.build/release/rtlsdr-probe --survey` with an idle receiver to check tuning and raw I/Q reads across the application modes.
+
+### Explicit receiver profiles
+
+Use `setIFProfile` when a client needs a particular IF while keeping the
+sample rate fixed. On R820T-family tuners the supported profiles are
+`.low` (1.525 MHz), `.medium` (2 MHz), `.narrow` (2.3 MHz) and `.wide`
+(3.57 MHz). Low and medium share filter coefficients. Narrow uses the
+288 kS/s filter and wide uses the 2.4 MS/s filter. The actual output sample
+rate is unchanged. The driver updates the filter, tuner LO and digital
+downconverter together. Explicit profiles persist across retunes and sample
+rate changes. An explicit bandwidth clears the profile and vice versa.
+`.automatic` restores sample-rate tracking. Direct sampling temporarily
+bypasses the tuner. R828D accepts automatic selection only.
+
+```swift
+try device.setIFProfile(.medium)
+try device.setStageGains(lna: 10, mixer: 2, vga: 8)
+let frequency = device.intermediateFrequencyHz
+let codes = device.stageGains
+let iq = try device.readSync(count: 32768)
+let levels = iq.withUnsafeBufferPointer { SignalMeasurement($0) }
+try device.setGainMode(.automatic)
+try device.setIFProfile(.automatic)
+```
+
+Readback describes committed settings. Hardware AGC and direct sampling
+return no fixed stage codes. Signal measurements use interleaved unsigned
+I/Q, report span and RMS around 127.5 in ADC counts, and count bytes at
+0 or 255. Empty and incomplete pairs are rejected. These measurements
+cannot establish antenna power or exclude overload upstream of the ADC.
+
+The C header defines `SWIFT_RTLSDR_PROFILES`. Use
+`swift_rtlsdr_set_if_profile` with the IF in Hz or zero for automatic,
+`swift_rtlsdr_get_if`, `swift_rtlsdr_get_stages`, and
+`swift_rtlsdr_measure` with buffers already owned by the caller.
 
 ## Swift Usage
 ```swift

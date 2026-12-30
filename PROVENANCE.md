@@ -36,3 +36,9 @@ The C shim maps the 29 legacy targets proportionally by step index onto the nati
 The optional [C header](Sources/CRTLSDR/include/rtl-sdr.h) follows the [Osmocom public API](https://github.com/osmocom/rtl-sdr/blob/797f8143266d983c56d8f35d2d442527529dd8a5/include/rtl-sdr.h) for interoperability, including names, units, opaque handles and callback signatures. Stage gain and dithering controls are extensions. Applications should rebuild against this package and check return codes for unsupported operations.
 
 SwiftRTLSDR is distributed under [Apache-2.0](LICENSE). Osmocom's linked sources carry GPL-2.0-or-later notices. When adding or adapting material, record the exact revision, relevant files, terms, required notices and changes. For new measurements, record board, tuner, frequency, input level, equipment, procedure and raw results.
+
+## IF selection experiments
+
+The bandwidth selector uses the existing SwiftRTLSDR register pairs from revision `c2d0f61` and ranges chosen from hardware trials on a Nooelec NESDR SMArt v5. The 1.525 MHz comparison point came from a prior review of librtlsdr behavior. The Swift implementation uses no imported filter table, code or calculation from that driver. The selection logic and the survey use SwiftRTLSDR and the macOS SDK. The standalone spectral measurements used Accelerate and the Swift driver. The HD trials used ADSBMap's existing receiver and decoder as a separate test client. Its dependency licenses remain a separate distribution consideration.
+
+See [methods and measurements](RELEASE.md#if-selection-experiments). Input power was unknown and varied over time. Results are receiver observations, not a calibrated characterization of every R82xx board.

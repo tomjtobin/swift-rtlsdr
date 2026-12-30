@@ -144,8 +144,8 @@ final class R82xxTuner {
     /// Configures the R82xx internal IF bandpass filter (`R10` / `R11`) for `bandwidthHz`.
     /// Returns the IF center in Hz for the demodulator and local oscillator.
     @discardableResult
-    func setBandwidth(using com: RTL2832Protocol, bandwidthHz: UInt32) throws -> UInt64 {
-        let cfg = bandwidthConfig(for: bandwidthHz)
+    func setBandwidth(using com: RTL2832Protocol, bandwidthHz: UInt32, profile: IFProfile = .automatic) throws -> UInt64 {
+        let cfg = bandwidthConfig(for: bandwidthHz, profile: profile)
         // R10[4] = FILT_Q, R10[3:0] = FILT_CODE (0 = widest .. 15 = narrowest)
         try write(com, reg: 0x0a, value: cfg.reg0a & 0x1f, mask: 0x1f)
         // R11[7:5] = FILT_BW / narrow-mode control, R11[3:0] = HP_COR (0x0f = lowest HPF corner)
@@ -158,36 +158,36 @@ final class R82xxTuner {
         let reg0a: UInt8
         let reg0b: UInt8
         let ifHz: UInt64
-        var filtCode: UInt8 { reg0a & 0x0f }
     }
 
-    func bandwidthConfig(for bandwidthHz: UInt32) -> BandwidthConfig {
-        // The NRSC-5 CU8 rate uses a lower IF and a matched filter pair. Changing
-        // just the filter at 3.57 MHz can attenuate one of the digital sidebands.
-        // Keep the untested R828D path and other sample rates on existing profiles.
-        if kind == .r820t && bandwidthHz == 1_488_375 {
-            return BandwidthConfig(reg0a: 0x0b, reg0b: 0x8a, ifHz: 2_000_000)
+    /// Select the IF and filter together. Use the requested tuner bandwidth,
+    /// which follows the actual sample rate only in automatic bandwidth mode.
+    /// The R820T medium profile was measured on a SMArt v5 (see RELEASE.md).
+    /// Keep the calibrated response for the unmeasured R828D and wider windows.
+    func bandwidthConfig(for bandwidthHz: UInt32, profile: IFProfile = .automatic) -> BandwidthConfig {
+        let cal = filCalCode & 0x0f
+        switch profile {
+        case .automatic: break
+        case .low, .medium:
+            return BandwidthConfig(reg0a: 0x0b, reg0b: 0x8a, ifHz: UInt64(profile.rawValue))
+        case .narrow:
+            return bandwidthConfig(for: 288_000)
+        case .wide:
+            return bandwidthConfig(for: 2_400_000)
         }
-        return Self.bandwidthConfig(for: bandwidthHz, calCode: filCalCode)
-    }
-
-    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2/R860 filter register values:
-    /// - Wide (`>= 1.75 MHz`, e.g. 2.0–2.4 MS/s ADS-B / UAT / Marine / DAB): widest coarse (`FILT_BW = 00`)
-    ///   and lowest HPF corner (`HP_COR = 0x0f`) at `IF = 3.570 MHz`.
-    /// - Medium (`600 kHz .. 1.75 MHz`, e.g. 1.2 MS/s FM / GMRS / Weather): calibrated `FILT_CODE = calCode`
-    ///   with `R11 = 0x6b` at `IF = 3.570 MHz`.
-    /// - Narrow (`< 600 kHz`, e.g. 288 kS/s AIS / APRS): narrowband filter mode (`R10 = 0x0f`, `R11 = 0x8f`)
-    ///   at `IF = 2.300 MHz` to attenuate strong out-of-band signals before the 8-bit ADC.
-    static func bandwidthConfig(for bandwidthHz: UInt32, calCode: UInt8) -> BandwidthConfig {
-        let cal = calCode & 0x0f
-        if bandwidthHz >= 2_200_000 {
-            return BandwidthConfig(reg0a: 0x10, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
-        } else if bandwidthHz >= 1_750_000 {
-            return BandwidthConfig(reg0a: 0x10 | min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
-        } else if bandwidthHz >= 600_000 {
-            return BandwidthConfig(reg0a: 0x10 | cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
-        } else {
+        switch bandwidthHz {
+        case ..<600_000:
             return BandwidthConfig(reg0a: 0x0f, reg0b: 0x8f, ifHz: 2_300_000)
+        case 1_400_000...1_500_000 where kind == .r820t:
+            // Keep this near the measured HD window. Extending it down to
+            // 1.2 MS/s caused clipping with the scanner's hardware AGC.
+            return BandwidthConfig(reg0a: 0x0b, reg0b: 0x8a, ifHz: 2_000_000)
+        case ..<1_750_000:
+            return BandwidthConfig(reg0a: 0x10 | cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
+        case ..<2_200_000:
+            return BandwidthConfig(reg0a: 0x10 | min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+        default:
+            return BandwidthConfig(reg0a: 0x10, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
         }
     }
 

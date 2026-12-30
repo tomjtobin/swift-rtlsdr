@@ -9,6 +9,15 @@ extern "C" {
 
 typedef struct rtlsdr_dev rtlsdr_dev_t;
 
+#define SWIFT_RTLSDR_PROFILES 1
+// R820T matched IF profiles in Hz: 1525000, 2000000, 2300000, 3570000.
+// Zero resumes automatic selection. set_tuner_bandwidth supersedes a profile.
+int swift_rtlsdr_set_if_profile(rtlsdr_dev_t *dev, uint32_t hz);
+uint32_t swift_rtlsdr_get_if(rtlsdr_dev_t *dev);
+int swift_rtlsdr_get_stages(rtlsdr_dev_t *dev, int *lna, int *mixer, int *vga);
+// Returns span or -1 for invalid IQ. RMS and rail byte count are optional.
+int swift_rtlsdr_measure(const uint8_t *iq, uint32_t bytes, double *rms, uint32_t *rails);
+
 enum rtlsdr_tuner {
     RTLSDR_TUNER_UNKNOWN = 0,
     RTLSDR_TUNER_E4000,

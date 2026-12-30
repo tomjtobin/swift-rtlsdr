@@ -158,21 +158,26 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertLessThan(abs(Int64(adsbPlan.actualHz) - 1_093_570_000), 500)
     }
 
-    func testDynamicIFBandwidthSelection() {
-        let wide = R82xxTuner.bandwidthConfig(for: 2_400_000, calCode: 7)
-        let adsb = R82xxTuner.bandwidthConfig(for: 2_000_000, calCode: 7)
-        let fm   = R82xxTuner.bandwidthConfig(for: 1_200_000, calCode: 7)
-        let ais  = R82xxTuner.bandwidthConfig(for: 288_000, calCode: 7)
-        XCTAssertEqual(wide.reg0b, 0x0f)
-        XCTAssertEqual(wide.filtCode, 0x00)
-        XCTAssertEqual(adsb.reg0b, 0x0f)
-        XCTAssertLessThanOrEqual(adsb.filtCode, 0x04)
-        XCTAssertEqual(fm.reg0b, 0x6b)
-        XCTAssertEqual(fm.reg0a, 0x10 | 7)
-        XCTAssertEqual(fm.ifHz, RTL2832Protocol.defaultIFHz)
-        XCTAssertEqual(ais.reg0b, 0x8f)
-        XCTAssertEqual(ais.reg0a, 0x0f)
-        XCTAssertEqual(ais.ifHz, 2_300_000)
+    func testDynamicIFBandwidthSelection() throws {
+        for kind: TunerKind in [.r820t, .r828d] {
+            let mock = MockUSBTransport()
+            let tuner = R82xxTuner(kind: kind, isBlogV4: false)
+            mock.tunerAddress = tuner.i2cAddress
+            try tuner.initialize(using: RTL2832Protocol(transport: mock))
+            XCTAssertEqual(tuner.filCalCode, 7)
+            for rate: UInt32 in [288_000, 599_999] {
+                XCTAssertEqual(tuner.bandwidthConfig(for: rate), .init(reg0a: 15, reg0b: 0x8f, ifHz: 2_300_000))
+            }
+            for rate: UInt32 in [600_000, 900_001, 1_200_000, 1_399_999, 1_500_001, 1_749_999] {
+                XCTAssertEqual(tuner.bandwidthConfig(for: rate), .init(reg0a: 0x17, reg0b: 0x6b, ifHz: 3_570_000))
+            }
+            for rate: UInt32 in [1_750_000, 2_000_000, 2_048_000, 2_083_334, 2_199_999] {
+                XCTAssertEqual(tuner.bandwidthConfig(for: rate), .init(reg0a: 0x14, reg0b: 15, ifHz: 3_570_000))
+            }
+            for rate: UInt32 in [2_200_000, 2_400_000, 3_200_000] {
+                XCTAssertEqual(tuner.bandwidthConfig(for: rate), .init(reg0a: 0x10, reg0b: 15, ifHz: 3_570_000))
+            }
+        }
     }
 
     func testGainStepsLNAFirstAndMonotonic() {
@@ -300,6 +305,7 @@ final class SwiftRTLSDRTests: XCTestCase {
         )
         let dev = try RTLSDRDevice(info: info, transport: mock)
         XCTAssertEqual(dev.tunerKind, .r828d)
+        XCTAssertThrowsError(try dev.setIFProfile(.medium))
 
         // HF frequency uses 28.8 MHz upconverter on Blog V4
         let hf = try dev.setCenterFrequency(14_074_000)
@@ -622,17 +628,79 @@ extension SwiftRTLSDRTests {
 }
 
 extension SwiftRTLSDRTests {
-    func testNRSC5ProfileScope() {
+    func testMediumBandwidthProfileScope() {
         let tuner = R82xxTuner(kind: .r820t, isBlogV4: false)
         let hd = tuner.bandwidthConfig(for: 1_488_375)
         XCTAssertEqual(hd, .init(reg0a: 0x0b, reg0b: 0x8a, ifHz: 2_000_000))
-        for rate: UInt32 in [1_200_000, 1_488_374, 1_488_376, 2_400_000] {
-            XCTAssertEqual(tuner.bandwidthConfig(for: rate).ifHz, RTL2832Protocol.defaultIFHz)
+        for rate: UInt32 in [1_400_000, 1_488_374, 1_488_376, 1_500_000] {
+            XCTAssertEqual(tuner.bandwidthConfig(for: rate), hd)
         }
         for blog in [true, false] {
             let other = R82xxTuner(kind: .r828d, isBlogV4: blog)
             XCTAssertEqual(other.bandwidthConfig(for: 1_488_375).ifHz, RTL2832Protocol.defaultIFHz)
         }
+    }
+
+    func testHardwareProfilesAndStageReadback() throws {
+        let dev = try device(MockUSBTransport())
+        let handle = registerDevice(dev)
+        defer { _ = rtlsdr_close(handle) }
+        try dev.setSampleRate(1_488_375)
+        try dev.setCenterFrequency(90_300_000)
+        XCTAssertEqual(dev.ifProfile, .automatic)
+        XCTAssertNil(dev.stageGains)
+        for profile: IFProfile in [.low,.medium,.narrow,.wide] {
+            XCTAssertEqual(setIFProfile(handle,profile.rawValue),0)
+            XCTAssertEqual(getIF(handle),profile.rawValue)
+            XCTAssertLessThan(abs(Int(dev.centerFrequencyHz) - 90_300_000),500)
+        }
+        XCTAssertEqual(setIFProfile(handle,777),-1)
+        XCTAssertEqual(dev.ifProfile,.wide)
+        try dev.setDirectSampling(.iBranch)
+        XCTAssertEqual(getIF(handle),0)
+        try dev.setDirectSampling(.off)
+        XCTAssertEqual(getIF(handle),3_570_000)
+        try dev.setTunerBandwidth(0)
+        XCTAssertEqual(dev.ifProfile,.automatic)
+        XCTAssertEqual(getIF(handle),2_000_000)
+        var l: Int32 = 0, m: Int32 = 0, v: Int32 = 0
+        XCTAssertEqual(rtlsdr_set_tuner_stage_gains(handle,11,4,9),0)
+        XCTAssertEqual(getStages(handle,&l,&m,&v),0)
+        XCTAssertEqual([l,m,v],[11,4,9])
+        try dev.setGainMode(.automatic)
+        XCTAssertEqual(getStages(handle,&l,&m,&v),-1)
+    }
+
+    func testSignalMeasurement() {
+        let bytes: [UInt8] = [0,255,127,128]
+        var rms = 0.0
+        var rails: UInt32 = 0
+        XCTAssertEqual(measureIQ(bytes,4,&rms,&rails),255)
+        XCTAssertEqual(rails,2)
+        XCTAssertEqual(rms,sqrt(8128.25),accuracy:0.0001)
+        XCTAssertEqual(measureIQ(bytes,3,nil,nil),-1)
+        XCTAssertEqual(measureIQ(nil,0,nil,nil),-1)
+    }
+
+    func testExplicitBandwidthAndDirectModeOverrideAutomaticIF() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.setCenterFrequency(162_175_000)
+        try dev.setSampleRate(1_450_000)
+        XCTAssertEqual(dev.intermediateFrequencyHz, 2_000_000)
+        mock.controlIns.removeAll()
+        try dev.setSampleRate(1_488_375)
+        XCTAssertFalse(mock.controlIns.contains { $0.wValue == 0x34 && $0.length == 3 })
+        try dev.setTunerBandwidth(1_450_000)
+        try dev.setSampleRate(2_400_000)
+        XCTAssertEqual(dev.intermediateFrequencyHz, 2_000_000)
+        try dev.setDirectSampling(.qBranch)
+        XCTAssertEqual(dev.intermediateFrequencyHz, 0)
+        try dev.setDirectSampling(.off)
+        XCTAssertEqual(dev.intermediateFrequencyHz, 2_000_000)
+        try dev.setTunerBandwidth(0)
+        XCTAssertEqual(dev.intermediateFrequencyHz, 3_570_000)
+        XCTAssertLessThan(abs(Int(dev.centerFrequencyHz) - 162_175_000), 500)
     }
 
     func testNRSC5RetunesLOAndDemodulatorTogether() throws {

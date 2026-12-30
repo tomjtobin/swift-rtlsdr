@@ -172,7 +172,9 @@ func run() throws {
 }
 
 do {
-    if CommandLine.arguments.contains("--hotplug") {
+    if CommandLine.arguments.contains("--survey") {
+        try survey()
+    } else if CommandLine.arguments.contains("--hotplug") {
         try qualifyHotplug()
     } else if CommandLine.arguments.contains("--qualify") {
         try qualify()

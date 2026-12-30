@@ -523,3 +523,33 @@ public func waitAsync(_ ptr: UnsafeMutableRawPointer?, _ callback: CRTLSDRReadAs
                       _ context: UnsafeMutableRawPointer?) -> Int32 {
     rtlsdr_read_async(ptr, callback, context, 0, 0)
 }
+
+@_cdecl("swift_rtlsdr_set_if_profile")
+public func setIFProfile(_ ptr: UnsafeMutableRawPointer?, _ hz: UInt32) -> Int32 {
+    guard let device = unwrap(ptr)?.device, let profile = IFProfile(rawValue: hz) else { return -1 }
+    do { try device.setIFProfile(profile); return 0 } catch { return -1 }
+}
+
+@_cdecl("swift_rtlsdr_get_if")
+public func getIF(_ ptr: UnsafeMutableRawPointer?) -> UInt32 {
+    UInt32(unwrap(ptr)?.device.intermediateFrequencyHz ?? 0)
+}
+
+@_cdecl("swift_rtlsdr_get_stages")
+public func getStages(_ ptr: UnsafeMutableRawPointer?, _ l: UnsafeMutablePointer<Int32>?,
+                      _ m: UnsafeMutablePointer<Int32>?, _ v: UnsafeMutablePointer<Int32>?) -> Int32 {
+    guard let stages = unwrap(ptr)?.device.stageGains, let l, let m, let v else { return -1 }
+    l.pointee = Int32(stages.lna)
+    m.pointee = Int32(stages.mixer)
+    v.pointee = Int32(stages.vga)
+    return 0
+}
+
+@_cdecl("swift_rtlsdr_measure")
+public func measureIQ(_ data: UnsafePointer<UInt8>?, _ count: UInt32,
+                      _ rms: UnsafeMutablePointer<Double>?, _ rails: UnsafeMutablePointer<UInt32>?) -> Int32 {
+    guard let data, let result = SignalMeasurement(.init(start: data, count: Int(count))) else { return -1 }
+    rms?.pointee = result.rms
+    rails?.pointee = UInt32(result.railBytes)
+    return Int32(result.span)
+}

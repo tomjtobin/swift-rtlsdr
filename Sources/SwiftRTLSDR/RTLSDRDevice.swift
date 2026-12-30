@@ -22,6 +22,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     public let info: RTLSDRDeviceInfo
     private struct Configuration {
+        var profile: IFProfile = .automatic
         var tunerKind: TunerKind = .r820t
         var centerFrequencyHz: UInt64 = 0
         var sampleRateHz: UInt32 = 2_048_000
@@ -40,6 +41,15 @@ public final class RTLSDRDevice: @unchecked Sendable {
     public var centerFrequencyHz: UInt64 { lock.withLock { config.centerFrequencyHz } }
     public var sampleRateHz: UInt32 { lock.withLock { config.sampleRateHz } }
     public var tunerBandwidthHz: UInt32 { lock.withLock { config.tunerBandwidthHz } }
+    /// Nominal analog IF for the committed settings. Direct sampling bypasses the tuner.
+    public var intermediateFrequencyHz: UInt64 {
+        lock.withLock {
+            guard config.directSampling == .off else { return 0 }
+            let bw = config.tunerBandwidthHz == 0 ? config.sampleRateHz : config.tunerBandwidthHz
+            return tuner.bandwidthConfig(for: bw, profile: config.profile).ifHz
+        }
+    }
+
     public var ppmCorrection: Int { lock.withLock { config.ppmCorrection } }
     public var gainMode: GainMode { lock.withLock { config.gainMode } }
     public var ditheringEnabled: Bool { lock.withLock { config.ditheringEnabled } }
@@ -159,7 +169,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     private func validateBandwidthLocked(_ hz: UInt32) throws {
         if let requestedRF {
-            let next = tuner.bandwidthConfig(for: hz)
+            let next = tuner.bandwidthConfig(for: hz, profile: config.profile)
             try tuner.validateRF(requestedRF, intermediate: next.ifHz)
         }
     }
@@ -167,7 +177,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
     private func applyTunerBandwidthLocked(_ bwHz: UInt32) throws {
         let previousIF = tuner.ifHz
         let effectiveIF = try com.withI2CGate {
-            let nextIF = try tuner.setBandwidth(using: com, bandwidthHz: bwHz)
+            let nextIF = try tuner.setBandwidth(using: com, bandwidthHz: bwHz, profile: config.profile)
             // Keep LO aligned with rfHz + ifHz if IF shifted after setCenterFrequency was already called.
             if nextIF != previousIF, let requestedRF {
                 let actual = try tuner.tune(using: com, rfHz: requestedRF)
@@ -237,12 +247,45 @@ public final class RTLSDRDevice: @unchecked Sendable {
     /// Sets the tuner IF filter bandwidth in Hz, or `0` for automatic tracking of `sampleRateHz`.
     public func setTunerBandwidth(_ hz: UInt32) throws {
         try configure {
+            config.profile = .automatic
             if config.directSampling == .off {
                 let bandwidth = hz == 0 ? config.sampleRateHz : hz
                 try validateBandwidthLocked(bandwidth)
                 try applyTunerBandwidthLocked(bandwidth)
             }
             config.tunerBandwidthHz = hz
+        }
+    }
+
+    public var ifProfile: IFProfile { lock.withLock { config.profile } }
+
+    /// A profile replaces any explicit bandwidth. Returning to automatic
+    /// resumes sample-rate tracking. Changes use the same rollback as retunes.
+    public func setIFProfile(_ profile: IFProfile) throws {
+        try configure {
+            guard profile == .automatic || config.tunerKind == .r820t else {
+                throw RTLSDRError.invalidConfiguration("Explicit IF requires R820T")
+            }
+            config.profile = profile
+            config.tunerBandwidthHz = 0
+            if config.directSampling == .off {
+                try validateBandwidthLocked(config.sampleRateHz)
+                try applyTunerBandwidthLocked(config.sampleRateHz)
+            }
+        }
+    }
+
+    /// Programmed manual codes. AGC and direct sampling have no fixed codes.
+    public var stageGains: (lna: UInt8, mixer: UInt8, vga: UInt8)? {
+        lock.withLock {
+            guard config.directSampling == .off else { return nil }
+            switch config.gainMode {
+            case .automatic: return nil
+            case .manual(let target):
+                let (lna, mixer) = R82xxTuner.gainSteps(tenthsDB: target)
+                return (lna, mixer, 8)
+            case .stages(let lna, let mixer, let vga): return (lna, mixer, vga)
+            }
         }
     }
 
@@ -404,7 +447,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
                 try tuner.setGain(using: com, mode: config.gainMode)
                 try tuner.setDithering(using: com, enabled: config.ditheringEnabled)
                 let bw = config.tunerBandwidthHz
-                try tuner.setBandwidth(using: com, bandwidthHz: bw == 0 ? config.sampleRateHz : bw)
+                try tuner.setBandwidth(using: com, bandwidthHz: bw == 0 ? config.sampleRateHz : bw, profile: config.profile)
             }
             try applyDemodPathLocked()
         }
