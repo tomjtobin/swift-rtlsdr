@@ -262,5 +262,55 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertEqual(rtlsdr_set_offset_tuning(nil, 1), -1)
         XCTAssertEqual(rtlsdr_get_offset_tuning(nil), -1)
         XCTAssertEqual(rtlsdr_set_tuner_bandwidth(nil, 2_000_000), -1)
+        XCTAssertEqual(rtlsdr_set_tuner_stage_gains(nil, 10, 8, 10), -1)
+        XCTAssertEqual(rtlsdr_set_dithering(nil, 1), -1)
+    }
+
+    func testThreeStageGainsAndDithering() throws {
+        let mock = MockUSBTransport()
+        let info = RTLSDRDeviceInfo(index: 0, locationID: 1, vendorID: 0x0bda, productID: 0x2838)
+        let dev = try RTLSDRDevice(info: info, transport: mock)
+        defer { dev.close() }
+
+        // Out-of-range stage codes must throw
+        XCTAssertThrowsError(try dev.setStageGains(lna: 16, mixer: 8, vga: 8))
+        XCTAssertThrowsError(try dev.setStageGains(lna: 8, mixer: 16, vga: 8))
+        XCTAssertThrowsError(try dev.setStageGains(lna: 8, mixer: 8, vga: 16))
+
+        mock.controlOuts.removeAll()
+        try dev.setStageGains(lna: 12, mixer: 5, vga: 11)
+        XCTAssertEqual(dev.gainMode, .stages(lna: 12, mixer: 5, vga: 11))
+        XCTAssertGreaterThan(dev.currentGainTenthsDB, 400)
+
+        let i2cWrites = mock.controlOuts.filter { $0.wIndex == 0x610 && $0.data.count == 2 }
+        let lastReg: (UInt8) -> UInt8? = { reg in
+            i2cWrites.last(where: { $0.data[0] == reg })?.data[1]
+        }
+        // R5: bit 4 = 1 (manual LNA) | code 12
+        XCTAssertEqual(lastReg(0x05)! & 0x1f, 0x10 | 12)
+        // R7: bit 4 = 0 (manual mixer) | code 5
+        XCTAssertEqual(lastReg(0x07)! & 0x1f, 5)
+        // R12: bits 7 & 4 = 0 (manual VGA) | code 11
+        XCTAssertEqual(lastReg(0x0c)! & 0x9f, 11)
+
+        // Disable dithering -> R18 (0x12) bit 4 = 1 (active-low)
+        mock.controlOuts.removeAll()
+        try dev.setDithering(false)
+        XCTAssertFalse(dev.ditheringEnabled)
+        let r12Disabled = mock.controlOuts.last(where: { $0.wIndex == 0x610 && $0.data.first == 0x12 })?.data[1]
+        XCTAssertNotNil(r12Disabled)
+        XCTAssertEqual(r12Disabled! & 0x10, 0x10)
+
+        // Retuning must preserve bit 4 = 1 (dithering disabled)
+        _ = try dev.setCenterFrequency(144_390_000)
+        let r12AfterTune = mock.controlOuts.last(where: { $0.wIndex == 0x610 && $0.data.first == 0x12 })?.data[1]
+        XCTAssertEqual(r12AfterTune! & 0x10, 0x10)
+
+        // Re-enable dithering -> R18 (0x12) bit 4 = 0
+        mock.controlOuts.removeAll()
+        try dev.setDithering(true)
+        XCTAssertTrue(dev.ditheringEnabled)
+        let r12Enabled = mock.controlOuts.last(where: { $0.wIndex == 0x610 && $0.data.first == 0x12 })?.data[1]
+        XCTAssertEqual(r12Enabled! & 0x10, 0x00)
     }
 }

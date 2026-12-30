@@ -188,10 +188,7 @@ public func rtlsdr_set_tuner_gain(_ devPtr: UnsafeMutableRawPointer?, _ gain: In
 @_cdecl("rtlsdr_get_tuner_gain")
 public func rtlsdr_get_tuner_gain(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
     guard let box = unwrap(devPtr) else { return 0 }
-    switch box.device.gainMode {
-    case .automatic: return 0
-    case .manual(let tenthsDB): return Int32(tenthsDB)
-    }
+    return Int32(box.device.currentGainTenthsDB)
 }
 
 @_cdecl("rtlsdr_set_tuner_gain_mode")
@@ -210,11 +207,40 @@ public func rtlsdr_set_tuner_gain_mode(_ devPtr: UnsafeMutableRawPointer?, _ man
     }
 }
 
+@_cdecl("rtlsdr_set_tuner_stage_gains")
+public func rtlsdr_set_tuner_stage_gains(
+    _ devPtr: UnsafeMutableRawPointer?,
+    _ lna: Int32,
+    _ mixer: Int32,
+    _ vga: Int32
+) -> Int32 {
+    guard let box = unwrap(devPtr),
+          (0...15).contains(lna), (0...15).contains(mixer), (0...15).contains(vga) else { return -1 }
+    box.manualGainMode = true
+    do {
+        try box.device.setStageGains(lna: UInt8(lna), mixer: UInt8(mixer), vga: UInt8(vga))
+        return 0
+    } catch {
+        return -1
+    }
+}
+
 @_cdecl("rtlsdr_set_tuner_bandwidth")
 public func rtlsdr_set_tuner_bandwidth(_ devPtr: UnsafeMutableRawPointer?, _ bw: UInt32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
     do {
         try box.device.setTunerBandwidth(bw)
+        return 0
+    } catch {
+        return -1
+    }
+}
+
+@_cdecl("rtlsdr_set_dithering")
+public func rtlsdr_set_dithering(_ devPtr: UnsafeMutableRawPointer?, _ dither: Int32) -> Int32 {
+    guard let box = unwrap(devPtr) else { return -1 }
+    do {
+        try box.device.setDithering(dither != 0)
         return 0
     } catch {
         return -1

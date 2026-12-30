@@ -15,6 +15,7 @@ public final class RTLSDRDevice {
     public private(set) var tunerBandwidthHz: UInt32 = 0 // 0 = automatic (tracks sample rate)
     public private(set) var ppmCorrection: Int = 0
     public private(set) var gainMode: GainMode = .automatic
+    public private(set) var ditheringEnabled: Bool = true
     public private(set) var digitalAGCEnabled: Bool = false
     public private(set) var directSampling: DirectSamplingMode = .off
     public private(set) var biasTeeEnabled: Bool = false
@@ -174,11 +175,46 @@ public final class RTLSDRDevice {
     }
 
     public func setGainMode(_ mode: GainMode) throws {
+        if case .stages(let lna, let mixer, let vga) = mode {
+            guard lna <= 15 && mixer <= 15 && vga <= 15 else {
+                throw RTLSDRError.invalidConfiguration("stage gain codes must be in 0...15 (got lna=\(lna), mixer=\(mixer), vga=\(vga))")
+            }
+        }
         try withOpenLock {
             try com.withI2CGate {
                 try tuner.setGain(using: com, mode: mode)
             }
             self.gainMode = mode
+        }
+    }
+
+    /// Sets individual R82xx manual gain stages (each `0...15`):
+    /// - `lna`: RF low-noise amplifier (`R5[3:0]`, ~0–36 dB)
+    /// - `mixer`: RF-to-IF mixer (`R7[3:0]`, ~0–18 dB)
+    /// - `vga`: post-IF-filter variable-gain amplifier (`R12[3:0]`, default `8`, ~3.5 dB/step)
+    public func setStageGains(lna: UInt8, mixer: UInt8, vga: UInt8) throws {
+        try setGainMode(.stages(lna: lna, mixer: mixer, vga: vga))
+    }
+
+    /// Approximate total gain in tenths of dB for the active manual or per-stage setting (`0` in auto mode).
+    public var currentGainTenthsDB: Int {
+        switch gainMode {
+        case .automatic:
+            return 0
+        case .manual(let tenthsDB):
+            return tenthsDB
+        case .stages(let lna, let mixer, let vga):
+            return R82xxTuner.approximateTenthsDB(lna: lna, mixer: mixer, vga: vga)
+        }
+    }
+
+    /// Enables or disables R82xx fractional-N PLL dithering (helps suppress spurs on narrowband signals).
+    public func setDithering(_ enabled: Bool) throws {
+        try withOpenLock {
+            try com.withI2CGate {
+                try tuner.setDithering(using: com, enabled: enabled)
+            }
+            self.ditheringEnabled = enabled
         }
     }
 

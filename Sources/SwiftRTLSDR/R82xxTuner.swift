@@ -60,6 +60,7 @@ final class R82xxTuner {
     var crystalHz: UInt64 = RTL2832Protocol.nominalCrystalHz
     private(set) var ifHz: UInt64 = RTL2832Protocol.defaultIFHz
     private(set) var filCalCode: UInt8 = 0
+    private(set) var ditheringEnabled: Bool = true
     private(set) var shadow: [UInt8] = R82xxTuner.initialRegisters
     private var selectedInput: UInt8?
 
@@ -121,7 +122,29 @@ final class R82xxTuner {
                 (0x05, lna, 0x0f),
                 (0x07, mixer, 0x0f)
             ])
+        case .stages(let lna, let mixer, let vga):
+            let cLNA = min(15, lna)
+            let cMix = min(15, mixer)
+            let cVGA = min(15, vga)
+            try writeMany(com, [
+                (0x05, 0x10 | cLNA, 0x1f),
+                (0x07, cMix, 0x1f),
+                (0x0c, cVGA, 0x9f)
+            ])
         }
+    }
+
+    /// Enables or disables R82xx fractional-N PLL sigma-delta dithering (`R18` / `0x12` bit 4, active-low).
+    func setDithering(using com: RTL2832Protocol, enabled: Bool) throws {
+        try write(com, reg: 0x12, value: enabled ? 0x00 : 0x10, mask: 0x10)
+        self.ditheringEnabled = enabled
+    }
+
+    static func approximateTenthsDB(lna: UInt8, mixer: UInt8, vga: UInt8) -> Int {
+        let l = lnaGainTenthsDB[Int(min(15, lna))]
+        let m = mixerGainTenthsDB[Int(min(15, mixer))]
+        let vgaDelta = (Int(min(15, vga)) - 8) * 35
+        return max(0, l + m + vgaDelta)
     }
 
     /// Configures the R82xx internal IF bandpass filter (`R10` / `R11`) for `bandwidthHz`.

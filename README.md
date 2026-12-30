@@ -14,7 +14,7 @@ Includes both an idiomatic Swift API (`SwiftRTLSDR`) and a drop-in C ABI compati
 - **Tuners:**
   - Rafael Micro **R820T / R820T2 / R860** (Nooelec NESDR SMArt v4/v5, RTL-SDR Blog v3, generic dongles)
   - Rafael Micro **R828D** (including RTL-SDR Blog V4 HF upconverter & notch filter switching)
-- **Features:** Frequency tuning, sample rate control (`225 kS/s`–`3.2 MS/s`), auto & manual 29-step gain, digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
+- **Features:** Frequency tuning, sample rate control (`225–300 kS/s` and `900–3200 kS/s`), dynamic IF bandwidth (`setTunerBandwidth`), auto & LNA-first manual 29-step gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
 
 ## Swift Usage
 ```swift
