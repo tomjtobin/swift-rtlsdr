@@ -74,6 +74,9 @@ int ciokit_usb_read_bulk_sync(
     uint32_t *out_read
 );
 
+// Reset cancellation before publishing the reader to other threads.
+void ciokit_usb_prepare_async(ciokit_usb_dev_t *dev);
+
 // Queued asynchronous bulk IN ring on the calling thread's CFRunLoop.
 // Blocks until ciokit_usb_cancel_async() is called or the device disconnects.
 int ciokit_usb_read_bulk_async(

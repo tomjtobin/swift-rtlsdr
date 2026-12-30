@@ -1,25 +1,50 @@
 import Foundation
 
 /// Native Swift RTL-SDR receiver backed by macOS IOKit (no `libusb`, no `librtlsdr`).
-public final class RTLSDRDevice {
-    private let lock = NSLock()
+public final class RTLSDRDevice: @unchecked Sendable {
+    // Protect configuration and lifecycle state, never hold across client callbacks.
+    private let lock = NSCondition()
+    private var reader: Thread?
+    private var cancelling = false
+    private var closed = false
     private let transport: USBTransport
     private let com: RTL2832Protocol
     private var tuner: R82xxTuner!
     private var isOpen = true
-    private var hasTunedFrequency = false
+    private var requestedRF: UInt64?
+    private var directRF: UInt64 = 0
+    private var requestedRate: UInt32 = 2_048_000
+    private var rtlBase: UInt64 = 28_800_000
+    private var tunerBase: UInt64 = 28_800_000
+    private var rtlClock: UInt64 { RTL2832Protocol.correctedCrystalHz(ppm: config.ppmCorrection, base: rtlBase) }
 
     public let info: RTLSDRDeviceInfo
-    public private(set) var tunerKind: TunerKind = .r820t
-    public private(set) var centerFrequencyHz: UInt64 = 100_000_000
-    public private(set) var sampleRateHz: UInt32 = 2_048_000
-    public private(set) var tunerBandwidthHz: UInt32 = 0 // 0 = automatic (tracks sample rate)
-    public private(set) var ppmCorrection: Int = 0
-    public private(set) var gainMode: GainMode = .automatic
-    public private(set) var ditheringEnabled: Bool = true
-    public private(set) var digitalAGCEnabled: Bool = false
-    public private(set) var directSampling: DirectSamplingMode = .off
-    public private(set) var biasTeeEnabled: Bool = false
+    private struct Configuration {
+        var tunerKind: TunerKind = .r820t
+        var centerFrequencyHz: UInt64 = 0
+        var sampleRateHz: UInt32 = 2_048_000
+        var tunerBandwidthHz: UInt32 = 0 // 0 = automatic (tracks sample rate)
+        var ppmCorrection: Int = 0
+        var gainMode: GainMode = .automatic
+        var ditheringEnabled: Bool = true
+        var digitalAGCEnabled: Bool = false
+        var directSampling: DirectSamplingMode = .off
+        var biasTeeEnabled: Bool = false
+        var testModeEnabled: Bool = false
+    }
+    private var config = Configuration()
+
+    public var tunerKind: TunerKind { lock.withLock { config.tunerKind } }
+    public var centerFrequencyHz: UInt64 { lock.withLock { config.centerFrequencyHz } }
+    public var sampleRateHz: UInt32 { lock.withLock { config.sampleRateHz } }
+    public var tunerBandwidthHz: UInt32 { lock.withLock { config.tunerBandwidthHz } }
+    public var ppmCorrection: Int { lock.withLock { config.ppmCorrection } }
+    public var gainMode: GainMode { lock.withLock { config.gainMode } }
+    public var ditheringEnabled: Bool { lock.withLock { config.ditheringEnabled } }
+    public var digitalAGCEnabled: Bool { lock.withLock { config.digitalAGCEnabled } }
+    public var directSampling: DirectSamplingMode { lock.withLock { config.directSampling } }
+    public var biasTeeEnabled: Bool { lock.withLock { config.biasTeeEnabled } }
+    public var testModeEnabled: Bool { lock.withLock { config.testModeEnabled } }
 
     /// Enumerates all attached RTL2832U-compatible USB devices via IOKit.
     public static func enumerateDevices() -> [RTLSDRDeviceInfo] {
@@ -74,33 +99,38 @@ public final class RTLSDRDevice {
         if info.isBlogV4 && detected != .r828d {
             throw RTLSDRError.unsupportedTuner
         }
-        self.tunerKind = detected
+        config.tunerKind = detected
         self.tuner = R82xxTuner(kind: detected, isBlogV4: info.isBlogV4)
 
+        tunerBase = tuner.crystalHz
         try com.withI2CGate {
             try tuner.initialize(using: com)
             try applyDemodPathLocked()
             try tuner.setGain(using: com, mode: .automatic)
         }
-        try applySampleRateLocked(sampleRateHz)
+        try applySampleRateLocked(config.sampleRateHz)
         try applyIFLocked(ifHz: tuner.ifHz)
         try com.softResetDemod()
     }
 
+    private var outputMode: UInt16 {
+        config.testModeEnabled ? 0x03 : (config.digitalAGCEnabled ? 0x25 : 0x05)
+    }
+
     private func applyDemodPathLocked() throws {
-        if directSampling != .off {
+        if config.directSampling != .off {
             tuner.standby(using: com)
             try com.demodWrite(page: 1, reg: 0xb1, value: 0x1a, width: 1)
             try com.demodWrite(page: 0, reg: 0x08, value: 0xcd, width: 1)
             try com.demodWrite(page: 1, reg: 0x15, value: 0x00, width: 1)
-            try com.demodWrite(page: 0, reg: 0x06, value: directSampling == .iBranch ? 0x80 : 0x90, width: 1)
-            try com.demodWrite(page: 0, reg: 0x19, value: digitalAGCEnabled ? 0x25 : 0x05, width: 1)
+            try com.demodWrite(page: 0, reg: 0x06, value: config.directSampling == .iBranch ? 0x80 : 0x90, width: 1)
+            try com.demodWrite(page: 0, reg: 0x19, value: outputMode, width: 1)
         } else {
             try com.demodWrite(page: 1, reg: 0xb1, value: 0x1a, width: 1)
             try com.demodWrite(page: 0, reg: 0x08, value: 0x4d, width: 1)
             try com.demodWrite(page: 1, reg: 0x15, value: 0x01, width: 1)
             try com.demodWrite(page: 0, reg: 0x06, value: 0x80, width: 1)
-            try com.demodWrite(page: 0, reg: 0x19, value: digitalAGCEnabled ? 0x25 : 0x05, width: 1)
+            try com.demodWrite(page: 0, reg: 0x19, value: outputMode, width: 1)
         }
     }
 
@@ -108,12 +138,16 @@ public final class RTLSDRDevice {
         guard (225_001...300_000).contains(hz) || (900_001...3_200_000).contains(hz) else {
             throw RTLSDRError.invalidConfiguration("sample rate \(hz) Hz out of RTL2832U range (225001...300000 or 900001...3200000)")
         }
-        let (ratio, actual) = RTL2832Protocol.sampleRateRatio(for: hz)
+        let (ratio, actual) = RTL2832Protocol.sampleRateRatio(for: hz, crystal: rtlBase)
+        guard actual > 0, abs(Int(actual) - Int(hz)) < 10 else {
+            throw RTLSDRError.invalidConfiguration("rate outside crystal range")
+        }
         try com.demodWrite(page: 1, reg: 0x9f, value: UInt16((ratio >> 16) & 0xffff), width: 2)
         try com.demodWrite(page: 1, reg: 0xa1, value: UInt16(ratio & 0xffff), width: 2)
         try com.softResetDemod()
-        self.sampleRateHz = actual
-        if tunerBandwidthHz == 0 && directSampling == .off {
+        requestedRate = hz
+        config.sampleRateHz = actual
+        if config.tunerBandwidthHz == 0 && config.directSampling == .off {
             try applyTunerBandwidthLocked(actual)
         }
     }
@@ -123,9 +157,9 @@ public final class RTLSDRDevice {
         let effectiveIF = try com.withI2CGate {
             let nextIF = try tuner.setBandwidth(using: com, bandwidthHz: bwHz)
             // Keep LO aligned with rfHz + ifHz if IF shifted after setCenterFrequency was already called.
-            if nextIF != previousIF && hasTunedFrequency {
-                let actual = try tuner.tune(using: com, rfHz: centerFrequencyHz)
-                self.centerFrequencyHz = actual
+            if nextIF != previousIF, let requestedRF {
+                let actual = try tuner.tune(using: com, rfHz: requestedRF)
+                config.centerFrequencyHz = actual
             }
             return nextIF
         }
@@ -133,7 +167,7 @@ public final class RTLSDRDevice {
     }
 
     private func applyIFLocked(ifHz: UInt64) throws {
-        let word = RTL2832Protocol.ifFrequencyWord(ifHz: ifHz, crystalHz: tuner.crystalHz)
+        let word = RTL2832Protocol.ifFrequencyWord(ifHz: ifHz, crystalHz: rtlClock)
         try com.demodWrite(page: 1, reg: 0x19, value: UInt16((word >> 16) & 0x3f), width: 1)
         try com.demodWrite(page: 1, reg: 0x1a, value: UInt16((word >> 8) & 0xff), width: 1)
         try com.demodWrite(page: 1, reg: 0x1b, value: UInt16(word & 0xff), width: 1)
@@ -141,45 +175,60 @@ public final class RTLSDRDevice {
 
     // MARK: - Public Tuning & Gain API
 
+    /// Distinct estimated gain steps with LNA-first allocation and VGA code 8.
+    /// Intermediate targets are rounded to the nearest available stage setting.
     public var supportedGainsTenthsDB: [Int] {
-        R82xxTuner.standardGainsTenthsDB
+        R82xxTuner.manualGainsTenthsDB
     }
 
     @discardableResult
     public func setSampleRate(_ hz: UInt32) throws -> UInt32 {
         try withOpenLock {
             try applySampleRateLocked(hz)
-            return sampleRateHz
+            return config.sampleRateHz
         }
     }
 
     @discardableResult
     public func setCenterFrequency(_ hz: UInt64) throws -> UInt64 {
-        try withOpenLock {
-            if directSampling != .off && hz < RTL2832Protocol.nominalCrystalHz {
-                try applyIFLocked(ifHz: hz)
-                try com.softResetDemod()
-                let quantized = (((hz << 22) / tuner.crystalHz) * tuner.crystalHz) >> 22
-                self.centerFrequencyHz = quantized
-                return quantized
-            }
-            let actual = try com.withI2CGate {
-                try tuner.tune(using: com, rfHz: hz)
-            }
+        try withOpenLock { try tuneLocked(hz) }
+    }
+
+    private func tuneLocked(_ hz: UInt64) throws -> UInt64 {
+        if config.directSampling != .off {
+            guard hz < rtlBase else { throw RTLSDRError.invalidConfiguration("direct sampling frequency") }
+            try applyIFLocked(ifHz: hz)
+            try com.softResetDemod()
+            directRF = hz
+            config.centerFrequencyHz = (((hz << 22) / rtlClock) * rtlClock) >> 22
+        } else {
+            guard hz <= 1_770_000_000 else { throw RTLSDRError.invalidConfiguration("RF frequency") }
+            let actual = try com.withI2CGate { try tuner.tune(using: com, rfHz: hz) }
             try applyIFLocked(ifHz: tuner.ifHz)
-            self.centerFrequencyHz = actual
-            self.hasTunedFrequency = true
-            return actual
+            requestedRF = hz
+            config.centerFrequencyHz = actual
+        }
+        return config.centerFrequencyHz
+    }
+
+    private func retuneLocked() throws {
+        if config.directSampling != .off {
+            _ = try tuneLocked(directRF)
+        } else if let requestedRF {
+            _ = try tuneLocked(requestedRF)
+        } else {
+            try applyIFLocked(ifHz: tuner.ifHz)
+            config.centerFrequencyHz = 0
         }
     }
 
     /// Sets the tuner IF filter bandwidth in Hz, or `0` for automatic tracking of `sampleRateHz`.
     public func setTunerBandwidth(_ hz: UInt32) throws {
         try withOpenLock {
-            self.tunerBandwidthHz = hz
-            guard directSampling == .off else { return }
-            let target = hz == 0 ? sampleRateHz : hz
-            try applyTunerBandwidthLocked(target)
+            if config.directSampling == .off {
+                try applyTunerBandwidthLocked(hz == 0 ? config.sampleRateHz : hz)
+            }
+            config.tunerBandwidthHz = hz
         }
     }
 
@@ -190,10 +239,10 @@ public final class RTLSDRDevice {
             }
         }
         try withOpenLock {
-            try com.withI2CGate {
-                try tuner.setGain(using: com, mode: mode)
+            if config.directSampling == .off {
+                try com.withI2CGate { try tuner.setGain(using: com, mode: mode) }
             }
-            self.gainMode = mode
+            config.gainMode = mode
         }
     }
 
@@ -205,7 +254,7 @@ public final class RTLSDRDevice {
         try setGainMode(.stages(lna: lna, mixer: mixer, vga: vga))
     }
 
-    /// Approximate total gain in tenths of dB for the active manual or per-stage setting (`0` in auto mode).
+    /// Requested manual target, estimated per-stage gain, or zero in automatic mode (tenths of dB).
     public var currentGainTenthsDB: Int {
         switch gainMode {
         case .automatic:
@@ -220,17 +269,17 @@ public final class RTLSDRDevice {
     /// Enables or disables R82xx fractional-N PLL dithering (helps suppress spurs on narrowband signals).
     public func setDithering(_ enabled: Bool) throws {
         try withOpenLock {
-            try com.withI2CGate {
-                try tuner.setDithering(using: com, enabled: enabled)
+            if config.directSampling == .off {
+                try com.withI2CGate { try tuner.setDithering(using: com, enabled: enabled) }
             }
-            self.ditheringEnabled = enabled
+            config.ditheringEnabled = enabled
         }
     }
 
     public func setDigitalAGC(_ enabled: Bool) throws {
         try withOpenLock {
-            try com.demodWrite(page: 0, reg: 0x19, value: enabled ? 0x25 : 0x05, width: 1)
-            self.digitalAGCEnabled = enabled
+            try com.demodWrite(page: 0, reg: 0x19, value: config.testModeEnabled ? 3 : (enabled ? 0x25 : 0x05), width: 1)
+            config.digitalAGCEnabled = enabled
         }
     }
 
@@ -242,46 +291,123 @@ public final class RTLSDRDevice {
             let word = RTL2832Protocol.ppmCorrectionWord(ppm: ppm)
             try com.demodWrite(page: 1, reg: 0x3e, value: (word >> 8) & 0x3f, width: 1)
             try com.demodWrite(page: 1, reg: 0x3f, value: word & 0xff, width: 1)
-            tuner.crystalHz = RTL2832Protocol.correctedCrystalHz(ppm: ppm)
-            self.ppmCorrection = ppm
+            tuner.crystalHz = RTL2832Protocol.correctedCrystalHz(ppm: ppm, base: tunerBase)
+            config.ppmCorrection = ppm
+            try retuneLocked()
         }
     }
 
-    public func setBiasTee(_ enabled: Bool) throws {
+    public func setBiasTee(_ enabled: Bool, gpio: UInt8 = 0) throws {
+        guard gpio < 8 else { throw RTLSDRError.invalidConfiguration("GPIO index") }
         try withOpenLock {
-            try com.setGPIO(pin: 0, high: enabled)
-            self.biasTeeEnabled = enabled
+            try com.setGPIO(pin: gpio, high: enabled)
+            if gpio == 0 { config.biasTeeEnabled = enabled }
+        }
+    }
+
+    public func setTestMode(_ enabled: Bool) throws {
+        try withOpenLock {
+            let value: UInt16 = enabled ? 3 : (config.digitalAGCEnabled ? 0x25 : 5)
+            try com.demodWrite(page: 0, reg: 0x19, value: value, width: 1)
+            config.testModeEnabled = enabled
+        }
+    }
+
+    public var crystalFrequencies: (rtl: UInt32, tuner: UInt32) {
+        lock.withLock { (UInt32(rtlClock), UInt32(tuner.crystalHz)) }
+    }
+
+    public func setCrystalFrequencies(rtl: UInt32, tunerHz: UInt32) throws {
+        guard rtl == 0 || (28_799_000...28_801_000).contains(rtl),
+              tunerHz == 0 || (16_000_000...32_000_000).contains(tunerHz) else {
+            throw RTLSDRError.invalidConfiguration("crystal frequency")
+        }
+        try withOpenLock {
+            let base = rtl == 0 ? rtlBase : UInt64(rtl)
+            let ratio = RTL2832Protocol.sampleRateRatio(for: requestedRate, crystal: base)
+            guard abs(Int(ratio.actualHz) - Int(requestedRate)) < 10 else {
+                throw RTLSDRError.invalidConfiguration("rate outside crystal range")
+            }
+            let changed = base != rtlBase
+            rtlBase = base
+            tunerBase = tunerHz == 0 ? base : UInt64(tunerHz)
+            tuner.crystalHz = RTL2832Protocol.correctedCrystalHz(ppm: config.ppmCorrection, base: tunerBase)
+            if changed { try applySampleRateLocked(requestedRate) }
+            try retuneLocked()
+        }
+    }
+
+    public func readEEPROM(offset: UInt8, count: Int) throws -> [UInt8] {
+        guard (0...(256 - Int(offset))).contains(count) else {
+            throw RTLSDRError.invalidConfiguration("EEPROM range")
+        }
+        return try withOpenLock {
+            try (0..<count).map { try com.i2cRead(address: 0xa0, reg: offset + UInt8($0), length: 1)[0] }
+        }
+    }
+
+    /// Persistent writes can change USB identification. A failed write may be partial.
+    public func writeEEPROM(offset: UInt8, bytes: [UInt8]) throws {
+        guard bytes.count <= 256 - Int(offset) else { throw RTLSDRError.invalidConfiguration("EEPROM range") }
+        try withOpenLock {
+            guard reader == nil else { throw RTLSDRError.accessDenied }
+            for (index, value) in bytes.enumerated() {
+                let reg = offset + UInt8(index)
+                if try com.i2cRead(address: 0xa0, reg: reg, length: 1)[0] == value { continue }
+                try com.i2cWrite(address: 0xa0, reg: reg, value: value)
+                Thread.sleep(forTimeInterval: 0.01)
+                guard try com.i2cRead(address: 0xa0, reg: reg, length: 1)[0] == value else {
+                    throw RTLSDRError.protocolViolation("EEPROM verification failed")
+                }
+            }
         }
     }
 
     public func setDirectSampling(_ mode: DirectSamplingMode) throws {
         try withOpenLock {
-            let wasDirect = self.directSampling != .off
-            self.directSampling = mode
+            guard mode != config.directSampling else { return }
+            let previous = config
+            var restored = false
+            defer { if !restored { config = previous } }
+            config.directSampling = mode
             try com.withI2CGate {
-                if wasDirect && mode == .off {
+                if mode == .off {
                     try tuner.initialize(using: com)
+                    try tuner.setGain(using: com, mode: config.gainMode)
+                    try tuner.setDithering(using: com, enabled: config.ditheringEnabled)
+                    let bw = config.tunerBandwidthHz
+                    _ = try tuner.setBandwidth(using: com, bandwidthHz: bw == 0 ? config.sampleRateHz : bw)
                 }
                 try applyDemodPathLocked()
             }
+            try retuneLocked()
+            restored = true
         }
     }
 
     public func resetBuffer() throws {
         try withOpenLock {
-            try com.resetAndEnableBulkEndpoint(enabled: true)
-            try? transport.clearBulkIn()
+            guard reader == nil else { throw RTLSDRError.accessDenied }
+            // Clear host-side stalls while the FIFO is held in reset. Doing this
+            // after enabling the endpoint can overrun the first transfer.
+            try com.resetAndEnableBulkEndpoint(enabled: false)
+            try transport.clearBulkIn()
+            try com.usbWriteU16(0x2148, 0)
         }
     }
 
     // MARK: - Streaming I/O
 
     public func readSync(into buffer: UnsafeMutablePointer<UInt8>, length: Int, timeoutMs: UInt32 = 1000) throws -> Int {
-        guard isOpen else { throw RTLSDRError.closed }
-        return try transport.readBulkSync(into: buffer, length: length, timeoutMs: timeoutMs)
+        try withOpenLock {
+            guard reader == nil else { throw RTLSDRError.accessDenied }
+            guard length > 0, UInt32(exactly: length) != nil else { throw RTLSDRError.invalidConfiguration("read length") }
+            return try transport.readBulkSync(into: buffer, length: length, timeoutMs: timeoutMs)
+        }
     }
 
     public func readSync(count: Int, timeoutMs: UInt32 = 1000) throws -> [UInt8] {
+        guard count > 0, UInt32(exactly: count) != nil else { throw RTLSDRError.invalidConfiguration("read count") }
         var out = [UInt8](repeating: 0, count: count)
         let n = try out.withUnsafeMutableBufferPointer { ptr in
             try readSync(into: ptr.baseAddress!, length: count, timeoutMs: timeoutMs)
@@ -297,25 +423,50 @@ public final class RTLSDRDevice {
         bufferLength: UInt32 = 262_144,
         handler: @escaping (_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Void
     ) throws {
-        guard isOpen else { throw RTLSDRError.closed }
-        try transport.readBulkAsync(numBuffers: bufferCount, bufferLength: bufferLength, callback: handler)
+        try withOpenLock {
+            guard reader == nil else { throw RTLSDRError.accessDenied }
+            reader = Thread.current
+            cancelling = false
+        }
+        defer {
+            lock.lock()
+            reader = nil
+            if !isOpen { finishCloseLocked() }
+            lock.broadcast()
+            lock.unlock()
+        }
+        try transport.stream(bufferCount, bufferLength, ready: {
+            // Replay cancellation requested between reserving and arming the ring.
+            lock.withLock { if cancelling { transport.cancelAsync() } }
+        }, callback: handler)
     }
 
-    /// Thread-safe cancellation of an active `readAsync` loop.
     public func cancelAsync() {
-        transport.cancelAsync()
+        lock.withLock {
+            guard reader != nil else { return }
+            cancelling = true
+            transport.cancelAsync()
+        }
     }
 
+    /// A callback may request close. Its reader finishes teardown after it returns.
     public func close() {
         lock.lock()
-        guard isOpen else {
-            lock.unlock()
-            return
-        }
+        defer { lock.unlock() }
+        guard !closed else { return }
         isOpen = false
-        lock.unlock()
+        if let reader {
+            cancelling = true
+            transport.cancelAsync()
+            if reader === Thread.current { return }
+            while !closed { lock.wait() }
+        } else {
+            finishCloseLocked()
+        }
+    }
 
-        transport.cancelAsync()
+    private func finishCloseLocked() {
+        closed = true
         try? com.resetAndEnableBulkEndpoint(enabled: false)
         try? com.setGPIO(pin: 0, high: false)
         if let tuner {

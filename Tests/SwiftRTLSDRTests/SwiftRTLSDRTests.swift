@@ -1,6 +1,7 @@
 import XCTest
 @testable import SwiftRTLSDR
 import CRTLSDR
+@testable import func CRTLSDRShim.registerDevice
 
 private final class MockUSBTransport: USBTransport {
     struct ControlOut {
@@ -22,8 +23,29 @@ private final class MockUSBTransport: USBTransport {
     var closed = false
     var syncPayload: [UInt8] = Array(repeating: 0x80, count: 1024)
     var asyncCancelled = false
+    var eeprom = [UInt8](repeating: 0, count: 256)
+    var address = 0
+    var writes = 0
+    var onCancel: (() -> Void)?
+    var onPrepare: (() -> Void)?
+    func stream(_ numBuffers: UInt32, _ bufferLength: UInt32, ready: () -> Void,
+                callback: @escaping (UnsafePointer<UInt8>, Int) -> Void) throws {
+        onPrepare?()
+        asyncCancelled = false
+        ready()
+        if !asyncCancelled {
+            try readBulkAsync(numBuffers: numBuffers, bufferLength: bufferLength, callback: callback)
+        }
+    }
 
     func controlOut(wValue: UInt16, wIndex: UInt16, data: [UInt8], timeoutMs: UInt32) throws {
+        if wIndex == 0x610, wValue == 0xa0 {
+            address = Int(data[0])
+            if data.count == 2 {
+                eeprom[address] = data[1]
+                writes += 1
+            }
+        }
         controlOuts.append(ControlOut(wValue: wValue, wIndex: wIndex, data: data))
         if (wIndex & 0xff00) == 0x200, let byte = data.first {
             sysRegisters[wValue] = byte
@@ -42,6 +64,7 @@ private final class MockUSBTransport: USBTransport {
         }
         // I2C read
         if wIndex == 0x600 {
+            if wValue == 0xa0 { return [eeprom[address]] }
             let addr = UInt8(wValue & 0xff)
             if addr != tunerAddress {
                 throw RTLSDRError.pipeStalled
@@ -86,6 +109,7 @@ private final class MockUSBTransport: USBTransport {
 
     func cancelAsync() {
         asyncCancelled = true
+        onCancel?()
     }
 
     func close() {
@@ -151,7 +175,7 @@ final class SwiftRTLSDRTests: XCTestCase {
     func testGainStepsLNAFirstAndMonotonic() {
         var prevLNA: UInt8 = 0
         var prevMix: UInt8 = 0
-        for g in R82xxTuner.standardGainsTenthsDB {
+        for g in 0...540 {
             let (lna, mixer) = R82xxTuner.gainSteps(tenthsDB: g)
             XCTAssertLessThanOrEqual(lna, 15)
             XCTAssertLessThanOrEqual(mixer, 15)
@@ -162,14 +186,54 @@ final class SwiftRTLSDRTests: XCTestCase {
             prevLNA = lna
             prevMix = mixer
         }
-        // ~80% manual gain (~40.2 dB, e.g. AIS) maximizes LNA before raising mixer
+        // A manual gain target (~40.2 dB, e.g. AIS) maximizes LNA before raising mixer
         let aisGain = R82xxTuner.gainSteps(tenthsDB: 402)
         XCTAssertEqual(aisGain.lna, 15)
         XCTAssertLessThanOrEqual(aisGain.mixer, 4)
         XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).lna, 0)
         XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 0).mixer, 0)
-        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).lna, 15)
-        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).mixer, 15)
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 540).lna, 15)
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 540).mixer, 15)
+    }
+
+    func testNativeGainEstimates() throws {
+        let dev = try device(MockUSBTransport())
+        defer { dev.close() }
+        let steps = dev.supportedGainsTenthsDB
+        XCTAssertEqual(steps, Set(steps).sorted())
+        XCTAssertEqual(steps.first, 0)
+        XCTAssertEqual(steps.last, 540)
+        XCTAssertFalse(steps.contains(496))
+        for gain in steps {
+            let codes = R82xxTuner.gainSteps(tenthsDB: gain)
+            XCTAssertEqual(R82xxTuner.approximateTenthsDB(lna: codes.lna, mixer: codes.mixer, vga: 8), gain)
+        }
+        XCTAssertEqual(R82xxTuner.gainSteps(tenthsDB: 496).mixer, 9)
+    }
+
+    func testCompatibilityGainAPI() throws {
+        let dev = try device(MockUSBTransport())
+        let handle = OpaquePointer(registerDevice(dev))
+        defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
+        XCTAssertEqual(rtlsdr_get_tuner_gains(handle, nil), 29)
+        var gains = [Int32](repeating: -1, count: 30)
+        XCTAssertEqual(rtlsdr_get_tuner_gains(handle, &gains), 29)
+        XCTAssertEqual(gains.removeLast(), -1)
+        XCTAssertEqual(gains, [0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229,
+                               254, 280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496])
+        XCTAssertEqual(rtlsdr_set_tuner_gain(handle, 496), 0)
+        XCTAssertEqual(rtlsdr_get_tuner_gain(handle), 0)
+        XCTAssertEqual(rtlsdr_set_tuner_gain_mode(handle, 1), 0)
+        XCTAssertEqual(dev.gainMode, .manual(tenthsDB: 540))
+        XCTAssertEqual(rtlsdr_get_tuner_gain(handle), 496)
+        for gain in gains {
+            XCTAssertEqual(rtlsdr_set_tuner_gain(handle, gain), 0)
+            XCTAssertEqual(rtlsdr_get_tuner_gain(handle), gain)
+        }
+        XCTAssertEqual(rtlsdr_set_tuner_stage_gains(handle, 15, 15, 8), 0)
+        XCTAssertEqual(rtlsdr_get_tuner_gain(handle), 540)
+        XCTAssertEqual(rtlsdr_set_tuner_gain_mode(handle, 0), 0)
+        XCTAssertEqual(rtlsdr_get_tuner_gain(handle), 0)
     }
 
     func testFullInitTuneGainAndCloseSequence() throws {
@@ -317,5 +381,125 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertTrue(dev.ditheringEnabled)
         let r12Enabled = mock.controlOuts.last(where: { $0.wIndex == 0x610 && $0.data.first == 0x12 })?.data[1]
         XCTAssertEqual(r12Enabled! & 0x10, 0x00)
+    }
+}
+
+extension SwiftRTLSDRTests {
+    private func device(_ mock: MockUSBTransport) throws -> RTLSDRDevice {
+        let info = RTLSDRDeviceInfo(index: 0, locationID: 1, vendorID: 0x0bda, productID: 0x2838)
+        return try RTLSDRDevice(info: info, transport: mock)
+    }
+
+    func testCallbackCloseDefersReleaseAndRejectsNestedReads() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.readAsync { _, _ in
+            do {
+                _ = try dev.readSync(count: 512)
+                XCTFail("concurrent sync read accepted")
+            } catch { XCTAssertEqual(error as? RTLSDRError, .accessDenied) }
+            dev.close()
+            XCTAssertTrue(mock.asyncCancelled)
+            XCTAssertFalse(mock.closed)
+        }
+        XCTAssertTrue(mock.closed)
+        dev.close()
+        XCTAssertThrowsError(try dev.readSync(count: 512))
+    }
+
+    func testCancelDuringSetup() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        mock.onPrepare = { [weak dev] in dev?.cancelAsync() }
+        try dev.readAsync { _, _ in XCTFail("lost cancellation") }
+        XCTAssertTrue(mock.asyncCancelled)
+        mock.onPrepare = nil
+        var calls = 0
+        try dev.readAsync { _, _ in calls += 1 }
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testExternalCloseWaitsForCallback() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let cancelled = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        mock.onCancel = { cancelled.signal() }
+        try dev.readAsync { _, _ in
+            DispatchQueue.global().async {
+                dev.close()
+                done.signal()
+            }
+            XCTAssertEqual(cancelled.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(done.wait(timeout: .now()), .timedOut)
+            XCTAssertFalse(mock.closed)
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(mock.closed)
+    }
+
+    func testR828DClocksAndImmediateRetune() throws {
+        let mock = MockUSBTransport()
+        mock.tunerAddress = 0x74
+        let dev = try device(mock)
+        XCTAssertEqual(dev.crystalFrequencies.rtl, 28_800_000)
+        XCTAssertEqual(dev.crystalFrequencies.tuner, 16_000_000)
+        let tuned = try dev.setCenterFrequency(1_090_000_000)
+        mock.controlIns.removeAll()
+        try dev.setPPMCorrection(10)
+        XCTAssertTrue(mock.controlIns.contains { $0.wValue == 0x74 && $0.length == 3 })
+        XCTAssertEqual(dev.crystalFrequencies.tuner, 16_000_160)
+        XCTAssertEqual(dev.crystalFrequencies.rtl, 28_800_288)
+        try dev.setPPMCorrection(0)
+        XCTAssertEqual(dev.centerFrequencyHz, tuned)
+        try dev.setCrystalFrequencies(rtl: 0, tunerHz: 0)
+        XCTAssertEqual(dev.crystalFrequencies.tuner, 28_800_000)
+        XCTAssertThrowsError(try dev.setCrystalFrequencies(rtl: 1, tunerHz: 0))
+    }
+
+    func testDirectSamplingRestoresConfiguration() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.setTunerBandwidth(288_000)
+        let previous = try dev.setCenterFrequency(144_390_000)
+        try dev.setDirectSampling(.iBranch)
+        try dev.setCenterFrequency(7_100_000)
+        XCTAssertThrowsError(try dev.setCenterFrequency(100_000_000))
+        try dev.setStageGains(lna: 7, mixer: 4, vga: 9)
+        try dev.setDithering(false)
+        mock.controlOuts.removeAll()
+        try dev.setDirectSampling(.off)
+        XCTAssertEqual(dev.centerFrequencyHz, previous)
+        XCTAssertEqual(dev.tunerBandwidthHz, 288_000)
+        let writes = mock.controlOuts.filter { $0.wValue == 0x34 && $0.data.count == 2 }
+        func register(_ reg: UInt8) -> UInt8 { writes.last { $0.data[0] == reg }?.data[1] ?? 0 }
+        XCTAssertEqual(register(5) & 15, 7)
+        XCTAssertEqual(register(7) & 15, 4)
+        XCTAssertEqual(register(12) & 15, 9)
+        XCTAssertEqual(register(0x12) & 16, 16)
+        XCTAssertThrowsError(try dev.setCenterFrequency(.max))
+        XCTAssertThrowsError(try dev.readSync(count: -1))
+    }
+
+    func testEEPROMBoundsVerificationAndWear() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        XCTAssertThrowsError(try dev.writeEEPROM(offset: 255, bytes: [1, 2]))
+        XCTAssertThrowsError(try dev.readEEPROM(offset: 255, count: 2))
+        try dev.writeEEPROM(offset: 254, bytes: [0, 42])
+        try dev.writeEEPROM(offset: 254, bytes: [0, 42])
+        XCTAssertEqual(try dev.readEEPROM(offset: 254, count: 2), [0, 42])
+        XCTAssertEqual(mock.writes, 1)
+    }
+
+    func testCounterOverridesAGC() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.setTestMode(true)
+        try dev.setDigitalAGC(true)
+        XCTAssertEqual(mock.controlOuts.last?.data, [3])
+        try dev.setTestMode(false)
+        XCTAssertEqual(mock.controlOuts.last?.data, [0x25])
+        XCTAssertThrowsError(try dev.setBiasTee(true, gpio: 8))
     }
 }

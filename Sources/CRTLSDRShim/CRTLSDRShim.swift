@@ -7,36 +7,70 @@ public typealias CRTLSDRReadAsyncCallback = @convention(c) (
     UnsafeMutableRawPointer?
 ) -> Void
 
-private final class DeviceNameCache {
+private final class DeviceNameCache: @unchecked Sendable {
     static let shared = DeviceNameCache()
     private let lock = NSLock()
-    private var names: [Int: UnsafeMutablePointer<CChar>] = [:]
+    private var names: [String: UnsafeMutablePointer<CChar>] = [:]
     private let empty: UnsafeMutablePointer<CChar> = strdup("")!
 
-    func pointer(for index: Int, value: String) -> UnsafePointer<CChar> {
+    func pointer(value: String) -> UnsafePointer<CChar> {
         lock.lock()
         defer { lock.unlock() }
-        if let old = names[index] {
-            free(old)
-        }
+        if let old = names[value] { return UnsafePointer(old) }
         let copy = strdup(value) ?? empty
-        names[index] = copy
+        names[value] = copy
         return UnsafePointer(copy)
     }
 
     var emptyPointer: UnsafePointer<CChar> { UnsafePointer(empty) }
 }
 
+// Conventional R82xx targets for librtlsdr clients. See PROVENANCE.md.
+private let compatibilityGains: [Int32] = [
+        0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
+        166, 197, 207, 229, 254, 280, 297, 328, 338, 364,
+        372, 386, 402, 421, 434, 439, 445, 480, 496
+    ]
+
 private final class ShimDeviceBox {
     let device: RTLSDRDevice
+    let gainLock = NSLock()
     var manualGainMode = false
     var lastManualGainTenths = 0
     init(_ device: RTLSDRDevice) { self.device = device }
+
+    // Called with gainLock held. Preserve the historical full-scale endpoint
+    // and keep C readback in the caller's units even when Swift quantizes it.
+    func applyManualGain(_ gain: Int) throws {
+        let target = gain >= Int(compatibilityGains.last!) ? device.supportedGainsTenthsDB.last! : gain
+        try device.setGainMode(.manual(tenthsDB: target))
+    }
+}
+
+// Opaque, non-dereferenceable tokens. Lookup acquires a strong reference
+// before a concurrent close can remove the handle. Never hold across USB I/O.
+private final class Handles: @unchecked Sendable {
+    static let shared = Handles()
+    private let lock = NSLock()
+    private var boxes: [UInt: ShimDeviceBox] = [:]
+    private var next: UInt = 1
+
+    func insert(_ box: ShimDeviceBox) -> UnsafeMutableRawPointer {
+        lock.withLock {
+            boxes[next] = box
+            defer { next += 1 }
+            return UnsafeMutableRawPointer(bitPattern: next)!
+        }
+    }
+
+    func lookup(_ ptr: UnsafeMutableRawPointer?, remove: Bool = false) -> ShimDeviceBox? {
+        let key = UInt(bitPattern: ptr)
+        return lock.withLock { remove ? boxes.removeValue(forKey: key) : boxes[key] }
+    }
 }
 
 private func unwrap(_ ptr: UnsafeMutableRawPointer?) -> ShimDeviceBox? {
-    guard let ptr else { return nil }
-    return Unmanaged<ShimDeviceBox>.fromOpaque(ptr).takeUnretainedValue()
+    Handles.shared.lookup(ptr)
 }
 
 private func copyCString(_ value: String, into dst: UnsafeMutablePointer<CChar>?, maxLen: Int = 256) {
@@ -60,7 +94,7 @@ public func rtlsdr_get_device_name(_ index: UInt32) -> UnsafePointer<CChar> {
     guard idx >= 0 && idx < devices.count else {
         return DeviceNameCache.shared.emptyPointer
     }
-    return DeviceNameCache.shared.pointer(for: idx, value: devices[idx].displayName)
+    return DeviceNameCache.shared.pointer(value: devices[idx].displayName)
 }
 
 @_cdecl("rtlsdr_get_device_usb_strings")
@@ -80,14 +114,17 @@ public func rtlsdr_get_device_usb_strings(
     return 0
 }
 
+func registerDevice(_ device: RTLSDRDevice) -> UnsafeMutableRawPointer {
+    Handles.shared.insert(ShimDeviceBox(device))
+}
+
 @_cdecl("rtlsdr_open")
 public func rtlsdr_open(_ outDev: UnsafeMutablePointer<UnsafeMutableRawPointer?>?, _ index: UInt32) -> Int32 {
     guard let outDev else { return -1 }
     outDev.pointee = nil
     do {
         let dev = try RTLSDRDevice(index: Int(index))
-        let box = ShimDeviceBox(dev)
-        outDev.pointee = Unmanaged.passRetained(box).toOpaque()
+        outDev.pointee = registerDevice(dev)
         return 0
     } catch {
         return -1
@@ -96,8 +133,7 @@ public func rtlsdr_open(_ outDev: UnsafeMutablePointer<UnsafeMutableRawPointer?>
 
 @_cdecl("rtlsdr_close")
 public func rtlsdr_close(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
-    guard let devPtr else { return -1 }
-    let box = Unmanaged<ShimDeviceBox>.fromOpaque(devPtr).takeRetainedValue()
+    guard let box = Handles.shared.lookup(devPtr, remove: true) else { return -1 }
     box.device.close()
     return 0
 }
@@ -162,23 +198,21 @@ public func rtlsdr_get_tuner_type(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
 
 @_cdecl("rtlsdr_get_tuner_gains")
 public func rtlsdr_get_tuner_gains(_ devPtr: UnsafeMutableRawPointer?, _ gains: UnsafeMutablePointer<Int32>?) -> Int32 {
-    guard let box = unwrap(devPtr) else { return -1 }
-    let table = box.device.supportedGainsTenthsDB
+    guard unwrap(devPtr) != nil else { return -1 }
     if let gains {
-        for (i, g) in table.enumerated() {
-            gains[i] = Int32(g)
-        }
+        for (i, gain) in compatibilityGains.enumerated() { gains[i] = gain }
     }
-    return Int32(table.count)
+    return Int32(compatibilityGains.count)
 }
 
 @_cdecl("rtlsdr_set_tuner_gain")
 public func rtlsdr_set_tuner_gain(_ devPtr: UnsafeMutableRawPointer?, _ gain: Int32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
-    box.lastManualGainTenths = Int(gain)
-    guard box.manualGainMode else { return 0 }
+    box.gainLock.lock()
+    defer { box.gainLock.unlock() }
     do {
-        try box.device.setGainMode(.manual(tenthsDB: Int(gain)))
+        if box.manualGainMode { try box.applyManualGain(Int(gain)) }
+        box.lastManualGainTenths = Int(gain)
         return 0
     } catch {
         return -1
@@ -188,19 +222,24 @@ public func rtlsdr_set_tuner_gain(_ devPtr: UnsafeMutableRawPointer?, _ gain: In
 @_cdecl("rtlsdr_get_tuner_gain")
 public func rtlsdr_get_tuner_gain(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
     guard let box = unwrap(devPtr) else { return 0 }
-    return Int32(box.device.currentGainTenthsDB)
+    return box.gainLock.withLock {
+        if case .manual = box.device.gainMode { return Int32(box.lastManualGainTenths) }
+        return Int32(box.device.currentGainTenthsDB)
+    }
 }
 
 @_cdecl("rtlsdr_set_tuner_gain_mode")
 public func rtlsdr_set_tuner_gain_mode(_ devPtr: UnsafeMutableRawPointer?, _ manual: Int32) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
-    box.manualGainMode = (manual != 0)
+    box.gainLock.lock()
+    defer { box.gainLock.unlock() }
     do {
-        if box.manualGainMode {
-            try box.device.setGainMode(.manual(tenthsDB: box.lastManualGainTenths))
+        if manual != 0 {
+            try box.applyManualGain(box.lastManualGainTenths)
         } else {
             try box.device.setGainMode(.automatic)
         }
+        box.manualGainMode = manual != 0
         return 0
     } catch {
         return -1
@@ -216,9 +255,11 @@ public func rtlsdr_set_tuner_stage_gains(
 ) -> Int32 {
     guard let box = unwrap(devPtr),
           (0...15).contains(lna), (0...15).contains(mixer), (0...15).contains(vga) else { return -1 }
-    box.manualGainMode = true
+    box.gainLock.lock()
+    defer { box.gainLock.unlock() }
     do {
         try box.device.setStageGains(lna: UInt8(lna), mixer: UInt8(mixer), vga: UInt8(vga))
+        box.manualGainMode = true
         return 0
     } catch {
         return -1
@@ -370,4 +411,92 @@ public func rtlsdr_cancel_async(_ devPtr: UnsafeMutableRawPointer?) -> Int32 {
     guard let box = unwrap(devPtr) else { return -1 }
     box.device.cancelAsync()
     return 0
+}
+
+@_cdecl("rtlsdr_get_index_by_serial")
+public func indexBySerial(_ serial: UnsafePointer<CChar>?) -> Int32 {
+    guard let serial else { return -1 }
+    let devices = RTLSDRDevice.enumerateDevices()
+    if devices.isEmpty { return -2 }
+    let name = String(cString: serial)
+    return Int32(devices.first { $0.serial == name }?.index ?? -3)
+}
+
+@_cdecl("rtlsdr_get_direct_sampling")
+public func directSampling(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
+    Int32(unwrap(ptr)?.device.directSampling.rawValue ?? -1)
+}
+
+@_cdecl("rtlsdr_set_testmode")
+public func testMode(_ ptr: UnsafeMutableRawPointer?, _ on: Int32) -> Int32 {
+    guard let box = unwrap(ptr) else { return -1 }
+    do {
+        try box.device.setTestMode(on != 0)
+        return 0
+    } catch { return -1 }
+}
+
+@_cdecl("rtlsdr_set_bias_tee_gpio")
+public func biasGPIO(_ ptr: UnsafeMutableRawPointer?, _ gpio: Int32, _ on: Int32) -> Int32 {
+    guard let box = unwrap(ptr), (0...7).contains(gpio) else { return -1 }
+    do {
+        try box.device.setBiasTee(on != 0, gpio: UInt8(gpio))
+        return 0
+    } catch { return -1 }
+}
+
+@_cdecl("rtlsdr_get_xtal_freq")
+public func getClocks(_ ptr: UnsafeMutableRawPointer?, _ rtl: UnsafeMutablePointer<UInt32>?,
+                      _ tuner: UnsafeMutablePointer<UInt32>?) -> Int32 {
+    guard let box = unwrap(ptr) else { return -1 }
+    let clocks = box.device.crystalFrequencies
+    rtl?.pointee = clocks.rtl
+    tuner?.pointee = clocks.tuner
+    return 0
+}
+
+@_cdecl("rtlsdr_set_xtal_freq")
+public func setClocks(_ ptr: UnsafeMutableRawPointer?, _ rtl: UInt32, _ tuner: UInt32) -> Int32 {
+    guard let box = unwrap(ptr) else { return -1 }
+    do {
+        try box.device.setCrystalFrequencies(rtl: rtl, tunerHz: tuner)
+        return 0
+    } catch RTLSDRError.invalidConfiguration { return -2 }
+    catch { return -1 }
+}
+
+@_cdecl("rtlsdr_set_tuner_if_gain")
+public func ifGain(_ ptr: UnsafeMutableRawPointer?, _ stage: Int32, _ gain: Int32) -> Int32 {
+    // E4000-specific IF stages have no R82xx equivalent.
+    unwrap(ptr) == nil ? -1 : -2
+}
+
+@_cdecl("rtlsdr_read_eeprom")
+public func readEEPROM(_ ptr: UnsafeMutableRawPointer?, _ data: UnsafeMutablePointer<UInt8>?,
+                       _ offset: UInt8, _ length: UInt16) -> Int32 {
+    guard let box = unwrap(ptr), let data else { return -1 }
+    guard Int(offset) + Int(length) <= 256 else { return -2 }
+    do {
+        let bytes = try box.device.readEEPROM(offset: offset, count: Int(length))
+        for (index, byte) in bytes.enumerated() { data[index] = byte }
+        return 0
+    } catch { return -3 }
+}
+
+@_cdecl("rtlsdr_write_eeprom")
+public func writeEEPROM(_ ptr: UnsafeMutableRawPointer?, _ data: UnsafeMutablePointer<UInt8>?,
+                        _ offset: UInt8, _ length: UInt16) -> Int32 {
+    guard let box = unwrap(ptr), let data else { return -1 }
+    guard Int(offset) + Int(length) <= 256 else { return -2 }
+    do {
+        let bytes = Array(UnsafeBufferPointer(start: data, count: Int(length)))
+        try box.device.writeEEPROM(offset: offset, bytes: bytes)
+        return 0
+    } catch { return -3 }
+}
+
+@_cdecl("rtlsdr_wait_async")
+public func waitAsync(_ ptr: UnsafeMutableRawPointer?, _ callback: CRTLSDRReadAsyncCallback?,
+                      _ context: UnsafeMutableRawPointer?) -> Int32 {
+    rtlsdr_read_async(ptr, callback, context, 0, 0)
 }

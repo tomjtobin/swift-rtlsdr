@@ -1,20 +1,17 @@
 # SwiftRTLSDR
 
-A permissive (**Apache-2.0**), native macOS **Swift + IOKit** driver for RTL2832U-based SDRs (R820T, R820T2, R860, and R828D / RTL-SDR Blog V4) — with **zero `libusb` and zero GPL `librtlsdr` dependencies**.
+SwiftRTLSDR is a native macOS driver for RTL2832U-based software-defined radios, written in Swift and IOKit, with an optional librtlsdr-compatible C interface.
 
-Includes both an idiomatic Swift API (`SwiftRTLSDR`) and a drop-in C ABI compatibility layer (`CRTLSDR` / `rtl-sdr.h`) so existing C/C++/Swift DSP code can swap out `librtlsdr` without rewriting receiver logic.
+For a native app targeting macOS 13 or later, add the `SwiftRTLSDR` Swift Package Manager product to your target. Use `RTLSDRDevice` to discover receivers, tune a frequency, adjust gain, and stream I/Q samples. The driver communicates directly with USB devices through IOKit and requires neither `libusb` nor `librtlsdr`.
 
-## Why?
-- **No GPL:** Licensed under Apache-2.0, compatible with MIT, BSD, commercial software, and the Mac App Store.
-- **No `libusb`:** Talks directly to macOS IOKit (`IOUSBLib`) for vendor control transfers, synchronous bulk reads, and queued multi-buffer asynchronous bulk streaming (`ReadPipeAsync` on a dedicated `CFRunLoop`).
-- **Mac App Sandbox friendly:** Works inside the App Sandbox with `com.apple.security.device.usb = true` (no DriverKit `dext` required).
+If your receiver code already calls `rtlsdr_*` functions, the optional [C interface](#optional-c-interface-crtlsdr) exposes the same driver through `rtl-sdr.h`.
 
 ## Supported Hardware
 - **Demodulator:** Realtek RTL2832U / RTL2838UHIDIR (`0x0BDA:0x2832`, `0x0BDA:0x2838`, plus common OEM VID/PIDs)
 - **Tuners:**
   - Rafael Micro **R820T / R820T2 / R860** (Nooelec NESDR SMArt v4/v5, RTL-SDR Blog v3, generic dongles)
   - Rafael Micro **R828D** (including RTL-SDR Blog V4 HF upconverter & notch filter switching)
-- **Features:** Frequency tuning, sample rate control (`225–300 kS/s` and `900–3200 kS/s`), dynamic IF bandwidth (`setTunerBandwidth`), auto & LNA-first manual 29-step gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
+- **Features:** Frequency tuning, sample rate control (`225,001–300,000 S/s` and `900,001–3,200,000 S/s`), dynamic IF bandwidth (`setTunerBandwidth`), automatic and LNA-first manual gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
 
 ## Swift Usage
 ```swift
@@ -26,7 +23,7 @@ defer { sdr.close() }
 
 try sdr.setSampleRate(2_000_000)
 try sdr.setCenterFrequency(1_090_000_000)
-try sdr.setGainMode(.manual(tenthsDB: 496))
+try sdr.setStageGains(lna: 15, mixer: 15, vga: 8)
 try sdr.resetBuffer()
 
 try sdr.readAsync(bufferCount: 16, bufferLength: 32_768) { bytes, length in
@@ -34,10 +31,25 @@ try sdr.readAsync(bufferCount: 16, bufferLength: 32_768) { bytes, length in
 }
 ```
 
-## Drop-In C ABI (`CRTLSDR`)
-Add `.product(name: "CRTLSDR", package: "swift-rtlsdr")` to a C/C++ or Swift target and `#include <rtl-sdr.h>`. All common `rtlsdr_*` functions (`rtlsdr_open`, `rtlsdr_set_center_freq`, `rtlsdr_set_sample_rate`, `rtlsdr_read_sync`, `rtlsdr_read_async`, `rtlsdr_cancel_async`, etc.) are exported with standard C linkage.
+Run this blocking read on a worker thread. The buffer is valid only during each callback. To stop, call `cancelAsync()` from the callback or another thread. Sandboxed apps need the `com.apple.security.device.usb` entitlement.
+
+## Gain controls
+
+- **Swift** supports `.automatic`, `.manual(tenthsDB:)` and explicit stage codes via `setStageGains(lna:mixer:vga:)`. The `supportedGainsTenthsDB` property lists estimates from the native LNA-first model. A target of 496 now rounds to the nearest modeled setting. To preserve the former maximum setting, use the stage codes in the example above.
+- **C** retains the conventional 29 targets through `rtlsdr_get_tuner_gains`. A manual request of 496 still selects maximum LNA and mixer with VGA at code 8.
+
+See [hardware references and gain provenance](PROVENANCE.md) for the model, measurement limits and compatibility decisions.
+
+## Optional C interface (`CRTLSDR`)
+
+Add `.product(name: "CRTLSDR", package: "swift-rtlsdr")` to your target, include `<rtl-sdr.h>` in your C or C++ source, and rebuild against the package.
+
+The interface exports all 37 librtlsdr 2.0.3 entry points and two extensions. Hardware-specific limitations are listed in the [release notes](RELEASE.md). The SwiftRTLSDRCompat product builds a separate dynamic library. Check the [public header](Sources/CRTLSDR/include/rtl-sdr.h) for the available functions. The package does not replace `librtlsdr.dylib` in prebuilt applications.
 
 ## Building & Testing
+
+See the [1.0 release notes](RELEASE.md) for compatibility limits, callback ownership and hardware test instructions.
+
 ```bash
 swift test
 swift run rtlsdr-probe

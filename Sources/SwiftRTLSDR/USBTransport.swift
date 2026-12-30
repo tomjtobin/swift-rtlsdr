@@ -3,6 +3,9 @@ import Foundation
 
 /// Abstract USB transport layer so RTL2832U / R82xx protocol logic can be
 /// unit-tested without physical hardware and swapped between IOKit / IOUSBHost.
+/// A device owns its transport exclusively. Streaming invokes callbacks on
+/// the reader thread and must tolerate concurrent cancellation and controls.
+/// Implement the ready overload when setup resets a cancellation flag.
 public protocol USBTransport: AnyObject {
     func controlOut(wValue: UInt16, wIndex: UInt16, data: [UInt8], timeoutMs: UInt32) throws
     func controlIn(wValue: UInt16, wIndex: UInt16, length: UInt16, timeoutMs: UInt32) throws -> [UInt8]
@@ -13,12 +16,25 @@ public protocol USBTransport: AnyObject {
         bufferLength: UInt32,
         callback: @escaping (_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Void
     ) throws
+    func stream(_ numBuffers: UInt32, _ bufferLength: UInt32, ready: () -> Void,
+                callback: @escaping (UnsafePointer<UInt8>, Int) -> Void) throws
     func cancelAsync()
     func close()
 }
 
+public extension USBTransport {
+    func stream(_ numBuffers: UInt32, _ bufferLength: UInt32, ready: () -> Void,
+                callback: @escaping (UnsafePointer<UInt8>, Int) -> Void) throws {
+        ready()
+        try readBulkAsync(numBuffers: numBuffers, bufferLength: bufferLength, callback: callback)
+    }
+}
+
 /// Native macOS IOKit (`IOUSBLib`) USB transport (zero `libusb` dependency).
 public final class IOKitUSBTransport: USBTransport {
+    private let lock = NSLock()
+    private var streaming = false
+    private var closing = false
     private var handle: OpaquePointer?
 
     public static func enumerateDevices() -> [RTLSDRDeviceInfo] {
@@ -52,6 +68,13 @@ public final class IOKitUSBTransport: USBTransport {
     }
 
     public func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        closing = true
+        if streaming, let h = handle {
+            _ = ciokit_usb_cancel_async(h)
+            return // Reader owns final release after all completions.
+        }
         if let h = handle {
             ciokit_usb_close(h)
             handle = nil
@@ -59,7 +82,10 @@ public final class IOKitUSBTransport: USBTransport {
     }
 
     public func controlOut(wValue: UInt16, wIndex: UInt16, data: [UInt8], timeoutMs: UInt32 = 500) throws {
-        guard let h = handle else { throw RTLSDRError.closed }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let h = handle else { throw RTLSDRError.closed }
+        guard data.count <= Int(UInt16.max) else { throw RTLSDRError.invalidConfiguration("control length") }
         let rc: Int32 = data.withUnsafeBufferPointer { ptr in
             ciokit_usb_control_out(h, wValue, wIndex, ptr.baseAddress, UInt16(data.count), timeoutMs)
         }
@@ -67,7 +93,9 @@ public final class IOKitUSBTransport: USBTransport {
     }
 
     public func controlIn(wValue: UInt16, wIndex: UInt16, length: UInt16, timeoutMs: UInt32 = 500) throws -> [UInt8] {
-        guard let h = handle else { throw RTLSDRError.closed }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let h = handle else { throw RTLSDRError.closed }
         var buf = [UInt8](repeating: 0, count: Int(length))
         var transferred: UInt32 = 0
         let rc: Int32 = buf.withUnsafeMutableBufferPointer { ptr in
@@ -81,12 +109,18 @@ public final class IOKitUSBTransport: USBTransport {
     }
 
     public func clearBulkIn() throws {
-        guard let h = handle else { throw RTLSDRError.closed }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let h = handle else { throw RTLSDRError.closed }
         try Self.check(ciokit_usb_clear_bulk_in(h))
     }
 
     public func readBulkSync(into buffer: UnsafeMutablePointer<UInt8>, length: Int, timeoutMs: UInt32 = 1000) throws -> Int {
-        guard let h = handle else { throw RTLSDRError.closed }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closing, let h = handle else { throw RTLSDRError.closed }
+        guard !streaming else { throw RTLSDRError.accessDenied }
+        guard length > 0, UInt32(exactly: length) != nil else { throw RTLSDRError.invalidConfiguration("read length") }
         var read: UInt32 = 0
         let rc = ciokit_usb_read_bulk_sync(h, buffer, UInt32(length), timeoutMs, &read)
         try Self.check(rc)
@@ -103,7 +137,28 @@ public final class IOKitUSBTransport: USBTransport {
         bufferLength: UInt32,
         callback: @escaping (_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Void
     ) throws {
-        guard let h = handle else { throw RTLSDRError.closed }
+        try stream(numBuffers, bufferLength, ready: {}, callback: callback)
+    }
+
+    public func stream(_ numBuffers: UInt32, _ bufferLength: UInt32, ready: () -> Void,
+                       callback: @escaping (UnsafePointer<UInt8>, Int) -> Void) throws {
+        let h: OpaquePointer = try lock.withLock {
+            guard !closing, let handle else { throw RTLSDRError.closed }
+            guard !streaming else { throw RTLSDRError.accessDenied }
+            ciokit_usb_prepare_async(handle)
+            streaming = true
+            return handle
+        }
+        defer {
+            lock.withLock {
+                streaming = false
+                if closing {
+                    ciokit_usb_close(h)
+                    handle = nil
+                }
+            }
+        }
+        ready()
         let box = CallbackBox(callback)
         let unmanaged = Unmanaged.passRetained(box)
         defer { unmanaged.release() }
@@ -119,6 +174,8 @@ public final class IOKitUSBTransport: USBTransport {
     }
 
     public func cancelAsync() {
+        lock.lock()
+        defer { lock.unlock() }
         if let h = handle {
             _ = ciokit_usb_cancel_async(h)
         }

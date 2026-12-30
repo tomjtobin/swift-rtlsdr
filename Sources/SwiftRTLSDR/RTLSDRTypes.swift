@@ -84,7 +84,7 @@ public enum TunerKind: String, Equatable, Sendable {
 public enum GainMode: Equatable, Sendable {
     /// Hardware LNA + mixer AGC enabled.
     case automatic
-    /// Single manual gain target in tenths of dB (0...496), staged LNA-first with VGA at code 8.
+    /// Target in tenths of dB. Hardware settings saturate at the LNA-first range with VGA at code 8.
     case manual(tenthsDB: Int)
     /// Explicit per-stage manual gain codes (each `0...15`): LNA (`R5[3:0]`), Mixer (`R7[3:0]`), VGA (`R12[3:0]`).
     case stages(lna: UInt8, mixer: UInt8, vga: UInt8)

@@ -1,0 +1,14 @@
+name: macOS
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
+      - run: swift build -c release
+      - run: Tests/Compatibility/check.sh
+      - run: swift build -Xswiftc -swift-version -Xswiftc 6

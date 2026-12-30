@@ -62,6 +62,16 @@ int rtlsdr_read_async(
     uint32_t buf_num,
     uint32_t buf_len
 );
+int rtlsdr_get_index_by_serial(const char *serial);
+int rtlsdr_get_direct_sampling(rtlsdr_dev_t *dev);
+int rtlsdr_set_testmode(rtlsdr_dev_t *dev, int on);
+int rtlsdr_set_bias_tee_gpio(rtlsdr_dev_t *dev, int gpio, int on);
+int rtlsdr_get_xtal_freq(rtlsdr_dev_t *dev, uint32_t *rtl, uint32_t *tuner);
+int rtlsdr_set_xtal_freq(rtlsdr_dev_t *dev, uint32_t rtl, uint32_t tuner);
+int rtlsdr_set_tuner_if_gain(rtlsdr_dev_t *dev, int stage, int gain);
+int rtlsdr_read_eeprom(rtlsdr_dev_t *dev, uint8_t *data, uint8_t offset, uint16_t len);
+int rtlsdr_write_eeprom(rtlsdr_dev_t *dev, uint8_t *data, uint8_t offset, uint16_t len);
+int rtlsdr_wait_async(rtlsdr_dev_t *dev, rtlsdr_read_async_cb_t cb, void *ctx);
 int rtlsdr_cancel_async(rtlsdr_dev_t *dev);
 
 #ifdef __cplusplus

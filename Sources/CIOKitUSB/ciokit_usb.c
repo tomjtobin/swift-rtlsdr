@@ -174,10 +174,7 @@ static int find_and_open_interface(ciokit_usb_dev_t *dev) {
             continue;
         }
 
-        kr = (*intf)->USBInterfaceOpenSeize(intf);
-        if (kr != kIOReturnSuccess) {
-            kr = (*intf)->USBInterfaceOpen(intf);
-        }
+        kr = (*intf)->USBInterfaceOpen(intf);
         if (kr != kIOReturnSuccess) {
             (*intf)->Release(intf);
             last_err = map_iokit_error(kr);
@@ -263,10 +260,7 @@ int ciokit_usb_open(uint32_t location_id, ciokit_usb_dev_t **out_dev) {
     (*plugIn)->Release(plugIn);
     if (res != S_OK || !usb_dev) return CIOKIT_USB_ERR_IO;
 
-    kr = (*usb_dev)->USBDeviceOpenSeize(usb_dev);
-    if (kr != kIOReturnSuccess) {
-        kr = (*usb_dev)->USBDeviceOpen(usb_dev);
-    }
+    kr = (*usb_dev)->USBDeviceOpen(usb_dev);
     if (kr != kIOReturnSuccess) {
         (*usb_dev)->Release(usb_dev);
         return map_iokit_error(kr);
@@ -407,7 +401,6 @@ int ciokit_usb_read_bulk_sync(
 
 typedef struct {
     ciokit_usb_dev_t *dev;
-    CFRunLoopRef run_loop;
     ciokit_usb_async_cb_t callback;
     void *user_ctx;
     uint32_t buf_len;
@@ -444,19 +437,18 @@ static void async_pipe_callback(void *refcon, IOReturn result, void *arg0) {
                 }
                 st->fatal_error = map_iokit_error(kr);
                 atomic_store(&st->dev->async_cancel, 1);
-                (*st->dev->interface)->AbortPipe(st->dev->interface, st->dev->bulk_in_pipe);
             }
-        } else if (result != kIOReturnAborted) {
+        } else {
             st->fatal_error = map_iokit_error(result);
             atomic_store(&st->dev->async_cancel, 1);
-            (*st->dev->interface)->AbortPipe(st->dev->interface, st->dev->bulk_in_pipe);
         }
     }
 
     st->in_flight--;
-    if (st->in_flight <= 0) {
-        CFRunLoopStop(st->run_loop);
-    }
+}
+
+void ciokit_usb_prepare_async(ciokit_usb_dev_t *dev) {
+    atomic_store(&dev->async_cancel, 0);
 }
 
 int ciokit_usb_read_bulk_async(
@@ -470,18 +462,18 @@ int ciokit_usb_read_bulk_async(
     if (num_buffers == 0) num_buffers = 16;
     if (buf_len == 0) buf_len = 262144;
     if (num_buffers > 64) num_buffers = 64;
+    if ((uint64_t)num_buffers * buf_len > 256ULL * 1024 * 1024) return CIOKIT_USB_ERR_PARAM;
 
     int expected = 0;
     if (!atomic_compare_exchange_strong(&dev->async_active, &expected, 1)) {
         return CIOKIT_USB_ERR_ACCESS;
     }
-    atomic_store(&dev->async_cancel, 0);
 
     CFRunLoopSourceRef source = NULL;
     IOReturn kr = (*dev->interface)->CreateInterfaceAsyncEventSource(dev->interface, &source);
     if (kr != kIOReturnSuccess || !source) {
         atomic_store(&dev->async_active, 0);
-        return map_iokit_error(kr);
+        return source ? map_iokit_error(kr) : CIOKIT_USB_ERR_IO;
     }
 
     CFRunLoopRef rl = CFRunLoopGetCurrent();
@@ -490,7 +482,6 @@ int ciokit_usb_read_bulk_async(
     async_ring_state_t state;
     memset(&state, 0, sizeof(state));
     state.dev = dev;
-    state.run_loop = rl;
     state.callback = callback;
     state.user_ctx = ctx;
     state.buf_len = buf_len;
@@ -507,6 +498,7 @@ int ciokit_usb_read_bulk_async(
     }
 
     for (uint32_t i = 0; i < num_buffers; i++) {
+        if (atomic_load(&dev->async_cancel)) break;
         slots[i].state = &state;
         slots[i].buf = pool + (size_t)i * (size_t)buf_len;
         kr = (*dev->interface)->ReadPipeAsync(
@@ -520,14 +512,20 @@ int ciokit_usb_read_bulk_async(
         if (kr != kIOReturnSuccess) {
             state.fatal_error = map_iokit_error(kr);
             atomic_store(&dev->async_cancel, 1);
-            (*dev->interface)->AbortPipe(dev->interface, dev->bulk_in_pipe);
             break;
         }
         state.in_flight++;
     }
 
-    if (state.in_flight > 0) {
-        CFRunLoopRun();
+    // Only the owner thread touches the pipe during cancellation. Abort after
+    // submission, and keep slots alive even if another source stops the loop.
+    int aborted = 0;
+    while (state.in_flight > 0) {
+        if (!aborted && atomic_load(&dev->async_cancel)) {
+            (*dev->interface)->AbortPipe(dev->interface, dev->bulk_in_pipe);
+            aborted = 1;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
     }
 
     CFRunLoopRemoveSource(rl, source, kCFRunLoopDefaultMode);
@@ -541,8 +539,5 @@ int ciokit_usb_read_bulk_async(
 int ciokit_usb_cancel_async(ciokit_usb_dev_t *dev) {
     if (!dev || !dev->interface) return CIOKIT_USB_ERR_PARAM;
     atomic_store(&dev->async_cancel, 1);
-    if (atomic_load(&dev->async_active)) {
-        (*dev->interface)->AbortPipe(dev->interface, dev->bulk_in_pipe);
-    }
     return CIOKIT_USB_OK;
 }

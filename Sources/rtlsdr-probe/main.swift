@@ -70,6 +70,7 @@ func run() throws {
     _ = try sdr.readSync(count: 32_768)
     _ = try sdr.readSync(count: 32_768)
     let fmBlock = try sdr.readSync(count: 65_536)
+    try check(fmBlock.count == 65_536, "FM read")
     let fmStats = computeIQStats(fmBlock)
     let fmSNR = carrierSNRdB(fmBlock, sampleRate: Double(rate), offsetHz: 300_000)
     print(String(format: "FM 88.5 MHz block: %d bytes, mean=(%.2f, %.2f), rms=%.2f, +300kHz SNR=%.1f dB",
@@ -79,9 +80,9 @@ func run() throws {
     print("\n--- Phase 2: Async Bulk Ring (1090 MHz @ 2.0 MS/s, 1.0s) ---")
     let adsbRate = try sdr.setSampleRate(2_000_000)
     let adsbFreq = try sdr.setCenterFrequency(1_090_000_000)
-    try sdr.setGainMode(.manual(tenthsDB: 496))
+    try sdr.setStageGains(lna: 15, mixer: 15, vga: 8)
     try sdr.resetBuffer()
-    print("Tuned center=\(adsbFreq) Hz, sampleRate=\(adsbRate) Hz, manual gain=49.6 dB")
+    print("Tuned center=\(adsbFreq) Hz, sampleRate=\(adsbRate) Hz, LNA/Mixer/VGA codes=15/15/8")
 
     var totalBytes = 0
     var callbackCount = 0
@@ -98,6 +99,7 @@ func run() throws {
     print(String(format: "Async ring: %d callbacks, %d bytes in %.3fs -> %.3f MS/s (target 2.000 MS/s)",
                  callbackCount, totalBytes, dt, msps))
 
+    try check((1.8...2.2).contains(msps), "async throughput")
     sdr.close()
 
     // 3. C ABI drop-in compatibility test (rtlsdr_* symbols)
@@ -112,19 +114,26 @@ func run() throws {
     }
     defer { _ = rtlsdr_close(cDev) }
 
+    try check(devices[0].serial.withCString { rtlsdr_get_index_by_serial($0) } == 0, "serial lookup")
+    var rtl: UInt32 = 0
+    var tuner: UInt32 = 0
+    try check(rtlsdr_get_xtal_freq(cDev, &rtl, &tuner) == 0 && rtl > 0 && tuner > 0, "crystals")
+    try check(rtlsdr_get_direct_sampling(cDev) == 0, "direct sampling")
     let gainCount = Int(rtlsdr_get_tuner_gains(cDev, nil))
+    try check(gainCount > 0, "gain count")
     var gains = [Int32](repeating: 0, count: max(0, gainCount))
-    _ = rtlsdr_get_tuner_gains(cDev, &gains)
+    try check(rtlsdr_get_tuner_gains(cDev, &gains) == gainCount, "gain table")
     print("rtlsdr_get_tuner_type() = \(rtlsdr_get_tuner_type(cDev).rawValue), gains = \(gainCount) steps (\(gains.first ?? 0)..\(gains.last ?? 0))")
 
-    _ = rtlsdr_set_sample_rate(cDev, 1_200_000)
-    _ = rtlsdr_set_center_freq(cDev, 462_350_000)
-    _ = rtlsdr_set_tuner_gain_mode(cDev, 0)
-    _ = rtlsdr_reset_buffer(cDev)
+    try check(rtlsdr_set_sample_rate(cDev, 1_200_000) == 0, "set_sample_rate")
+    try check(rtlsdr_set_center_freq(cDev, 462_350_000) == 0, "set_center_freq")
+    try check(rtlsdr_set_tuner_gain_mode(cDev, 0) == 0, "set_tuner_gain_mode")
+    try check(rtlsdr_reset_buffer(cDev) == 0, "reset_buffer")
 
     var cBuf = [UInt8](repeating: 0, count: 32_768)
     var cRead: Int32 = 0
     let rc = rtlsdr_read_sync(cDev, &cBuf, Int32(cBuf.count), &cRead)
+    try check(rc == 0 && Int(cRead) == cBuf.count, "C read")
     let cStats = computeIQStats(cBuf)
     print(String(format: "C ABI rtlsdr_read_sync(462.35 MHz): rc=%d read=%d rms=%.2f", rc, cRead, cStats.rms))
 
@@ -134,14 +143,14 @@ func run() throws {
         ("1.2 MS/s", 1_200_000, 100_000),
         ("288 kS/s",   288_000,  50_000)
     ] {
-        _ = rtlsdr_set_sample_rate(cDev, sr)
-        _ = rtlsdr_set_center_freq(cDev, UInt32(162_400_000 - Int(off)))
-        _ = rtlsdr_set_tuner_gain_mode(cDev, 0)
-        _ = rtlsdr_reset_buffer(cDev)
+        try check(rtlsdr_set_sample_rate(cDev, sr) == 0, "set_sample_rate")
+        try check(rtlsdr_set_center_freq(cDev, UInt32(162_400_000 - Int(off))) == 0, "set_center_freq")
+        try check(rtlsdr_set_tuner_gain_mode(cDev, 0) == 0, "set_tuner_gain_mode")
+        try check(rtlsdr_reset_buffer(cDev) == 0, "reset_buffer")
         var tmp = [UInt8](repeating: 0, count: 65_536)
         var nr: Int32 = 0
-        _ = rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr)
-        _ = rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr)
+        try check(rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr) == 0 && Int(nr) == tmp.count, "NOAA read")
+        try check(rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr) == 0 && Int(nr) == tmp.count, "NOAA read")
         let st = computeIQStats(tmp)
         let snr = carrierSNRdB(tmp, sampleRate: Double(sr), offsetHz: off, noiseDeltaHz: 12_500)
         print(String(format: "  %@: actualRate=%u Hz, rms=%.2f, 162.400 MHz SNR=%.1f dB",
@@ -152,7 +161,11 @@ func run() throws {
 }
 
 do {
-    try run()
+    if CommandLine.arguments.contains("--qualify") {
+        try qualify()
+    } else {
+        try run()
+    }
 } catch {
     fputs("ERROR: \(error.localizedDescription)\n", stderr)
     exit(1)

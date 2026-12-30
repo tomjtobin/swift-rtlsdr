@@ -15,6 +15,11 @@ let package = Package(
             name: "CRTLSDR",
             targets: ["CRTLSDR"]
         ),
+        .library(
+            name: "SwiftRTLSDRCompat",
+            type: .dynamic,
+            targets: ["CRTLSDR"]
+        ),
         .executable(
             name: "rtlsdr-probe",
             targets: ["rtlsdr-probe"]
@@ -47,7 +52,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SwiftRTLSDRTests",
-            dependencies: ["SwiftRTLSDR", "CRTLSDR"]
+            dependencies: ["SwiftRTLSDR", "CRTLSDR", "CRTLSDRShim"]
         )
     ]
 )

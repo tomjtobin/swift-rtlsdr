@@ -1,14 +1,7 @@
 import Foundation
 
-/// Clean-room Rafael Micro R820T / R820T2 / R860 / R828D silicon tuner driver.
+/// Rafael Micro R820T / R820T2 / R860 / R828D silicon tuner driver.
 final class R82xxTuner {
-    /// Standard 29 gain steps in tenths of dB (0.0 dB .. 49.6 dB), matching common RTL-SDR clients.
-    static let standardGainsTenthsDB: [Int] = [
-        0, 9, 14, 27, 37, 77, 87, 125, 144, 157,
-        166, 197, 207, 229, 254, 280, 297, 328, 338, 364,
-        372, 386, 402, 421, 434, 439, 445, 480, 496
-    ]
-
     private static let initialRegisters: [UInt8] = [
         0x83, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c, 0xf5, 0x63, 0x75, 0x68, 0x6c,
         0x83, 0x80, 0x00, 0x0f, 0x00, 0xc0, 0x30, 0x48, 0xcc, 0x60, 0x00, 0x54,
@@ -71,6 +64,7 @@ final class R82xxTuner {
     init(kind: TunerKind, isBlogV4: Bool) {
         self.kind = kind
         self.isBlogV4 = isBlogV4
+        if kind == .r828d && !isBlogV4 { crystalHz = 16_000_000 }
     }
 
     /// Probes I2C addresses `0x34` (R820T/R820T2/R860) and `0x74` (R828D) for chip ID `0x69`.
@@ -308,7 +302,8 @@ final class R82xxTuner {
         let vco = loHz * mix
         let twoXtal = 2 * crystalHz
         let integer = vco / twoXtal
-        guard (13...63).contains(integer) else {
+        // Six NI bits and two SI bits encode N - 13. A 16 MHz R828D needs N > 63.
+        guard (13...268).contains(integer) else {
             throw RTLSDRError.pllUnlocked
         }
 
@@ -321,21 +316,27 @@ final class R82xxTuner {
         return PLLPlan(divider: UInt8(divider), integerReg: intReg, sdm: sdm, actualHz: actual)
     }
 
-    /// Bench-measured relative gain (tenths of dB) per R820T2 LNA code (`0...15`).
+    /// Estimated relative gain (tenths of dB) per LNA code (`0...15`).
     private static let lnaGainTenthsDB: [Int] = [
         0, 30, 70, 100, 130, 150, 180, 210, 230, 270, 280, 300, 310, 340, 350, 360
     ]
 
-    /// Bench-measured relative gain (tenths of dB) per R820T2 mixer code (`0...15`).
+    /// Estimated relative gain (tenths of dB) per mixer code (`0...15`).
     private static let mixerGainTenthsDB: [Int] = [
         0, 20, 40, 50, 70, 80, 100, 110, 120, 140, 150, 170, 170, 180, 180, 180
     ]
 
-    /// Front-first (LNA-first) gain staging for minimum noise figure on weak RF signals:
+    /// Distinct estimates reachable by filling the LNA first, at VGA code 8.
+    static let manualGainsTenthsDB: [Int] = {
+        let maxLNA = lnaGainTenthsDB[15]
+        return Set(lnaGainTenthsDB + mixerGainTenthsDB.map { maxLNA + $0 }).sorted()
+    }()
+
+    /// LNA-first gain staging for weak signals
     /// raises LNA (`0 -> 15`, up to ~36 dB) before raising mixer (`0 -> 15`, up to ~18 dB).
     static func gainSteps(tenthsDB: Int) -> (lna: UInt8, mixer: UInt8) {
         let target = max(0, tenthsDB)
-        if target >= 496 {
+        if target >= lnaGainTenthsDB[15] + mixerGainTenthsDB[15] {
             return (15, 15)
         }
         // Fill LNA stage first (0..15)

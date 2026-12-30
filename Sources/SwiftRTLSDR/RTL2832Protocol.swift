@@ -1,6 +1,6 @@
 import Foundation
 
-/// Clean-room RTL2832U USB / SYS / DEMOD / I2C / GPIO register protocol.
+/// RTL2832U USB / SYS / DEMOD / I2C / GPIO register protocol.
 struct RTL2832Protocol {
     static let nominalCrystalHz: UInt64 = 28_800_000
     static let defaultIFHz: UInt64 = 3_570_000
@@ -138,8 +138,8 @@ struct RTL2832Protocol {
 
     // MARK: - Math Helpers
 
-    static func correctedCrystalHz(ppm: Int) -> UInt64 {
-        UInt64((Int64(nominalCrystalHz) * (1_000_000 + Int64(ppm))) / 1_000_000)
+    static func correctedCrystalHz(ppm: Int, base: UInt64 = nominalCrystalHz) -> UInt64 {
+        UInt64((Int64(base) * (1_000_000 + Int64(ppm))) / 1_000_000)
     }
 
     static func ppmCorrectionWord(ppm: Int) -> UInt16 {
@@ -155,11 +155,12 @@ struct RTL2832Protocol {
     /// Computes the 28-bit RTL2832U resampler register value (`0x0fff_fffc` mask) and actual achieved sample rate.
     /// For low sample rates (225–300 kS/s), bit 27 (`0x0800_0000`) is mirrored by hardware into bit 28
     /// (`realRatio = ratio | ((ratio & 0x0800_0000) << 1)`), so `0x9f` must receive `0x0900` (not `0x1900`) for 288 kS/s.
-    static func sampleRateRatio(for rateHz: UInt32) -> (ratio: UInt32, actualHz: UInt32) {
-        let raw = (nominalCrystalHz << 22) / UInt64(rateHz)
+    static func sampleRateRatio(for rateHz: UInt32, crystal: UInt64 = nominalCrystalHz) -> (ratio: UInt32, actualHz: UInt32) {
+        let raw = (crystal << 22) / UInt64(rateHz)
         let ratio = UInt32(truncatingIfNeeded: raw) & 0x0fff_fffc
         let realRatio = UInt64(ratio) | ((UInt64(ratio) & 0x0800_0000) << 1)
-        let actual = UInt32((nominalCrystalHz << 22) / realRatio)
+        guard realRatio > 0 else { return (ratio, 0) }
+        let actual = UInt32((crystal << 22) / realRatio)
         return (ratio, actual)
     }
 
