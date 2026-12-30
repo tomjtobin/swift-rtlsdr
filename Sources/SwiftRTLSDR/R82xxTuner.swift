@@ -142,42 +142,43 @@ final class R82xxTuner {
     }
 
     /// Configures the R82xx internal IF bandpass filter (`R10` / `R11`) for `bandwidthHz`.
-    /// Returns the active IF center frequency in Hz (always `3_570_000` Hz for wide/standard
-    /// settings, lowered to `2_300_000` Hz only for narrowband `< 1.0 MHz` modes).
+    /// Returns the active IF center frequency in Hz (`3_570_000` Hz for standard/wideband modes,
+    /// `2_300_000` Hz for `< 600 kHz` narrowband modes such as `288 kS/s` AIS/APRS).
     @discardableResult
     func setBandwidth(using com: RTL2832Protocol, bandwidthHz: UInt32) throws -> UInt64 {
         let cfg = Self.bandwidthConfig(for: bandwidthHz, calCode: filCalCode)
-        // R10[4] = FILT_Q (1 = high Q), R10[3:0] = FILT_CODE (0 = widest .. 15 = narrowest)
-        try write(com, reg: 0x0a, value: 0x10 | (cfg.filtCode & 0x0f), mask: 0x1f)
-        // R11[7:5] = FILT_BW coarse width, R11[3:0] = HP_COR (0x0f = lowest HPF corner)
+        // R10[4] = FILT_Q, R10[3:0] = FILT_CODE (0 = widest .. 15 = narrowest)
+        try write(com, reg: 0x0a, value: cfg.reg0a & 0x1f, mask: 0x1f)
+        // R11[7:5] = FILT_BW / narrow-mode control, R11[3:0] = HP_COR (0x0f = lowest HPF corner)
         try write(com, reg: 0x0b, value: cfg.reg0b, mask: 0xef)
         self.ifHz = cfg.ifHz
         return cfg.ifHz
     }
 
     struct BandwidthConfig: Equatable {
-        let filtCode: UInt8
+        let reg0a: UInt8
         let reg0b: UInt8
         let ifHz: UInt64
+        var filtCode: UInt8 { reg0a & 0x0f }
     }
 
-    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2 filter register values at `IF = 3.570 MHz`:
+    /// Maps a requested IF bandwidth (Hz) to R820T/R820T2/R860 filter register values:
     /// - Wide (`>= 1.75 MHz`, e.g. 2.0–2.4 MS/s ADS-B / UAT / Marine / DAB): widest coarse (`FILT_BW = 00`)
-    ///   and lowest HPF corner (`HP_COR = 0x0f`) so fast 0.5 µs ADS-B pulses pass unattenuated.
-    /// - Standard / narrow (`< 1.75 MHz`, e.g. 1.2 MS/s FM / GMRS / Weather and 288 kS/s AIS / APRS):
-    ///   calibrated `FILT_CODE = calCode` with `R11 = 0x6b` (`FILT_BW = 11`, `HP_COR = 0x0b`), keeping
-    ///   3.570 MHz centered cleanly in the passband while the RTL2832U decimation FIR narrows to `±fs/2`.
+    ///   and lowest HPF corner (`HP_COR = 0x0f`) at `IF = 3.570 MHz`.
+    /// - Medium (`600 kHz .. 1.75 MHz`, e.g. 1.2 MS/s FM / GMRS / Weather): calibrated `FILT_CODE = calCode`
+    ///   with `R11 = 0x6b` at `IF = 3.570 MHz`.
+    /// - Narrow (`< 600 kHz`, e.g. 288 kS/s AIS / APRS): narrowband filter mode (`R10 = 0x0f`, `R11 = 0x8f`)
+    ///   at `IF = 2.300 MHz` to attenuate strong out-of-band signals before the 8-bit ADC.
     static func bandwidthConfig(for bandwidthHz: UInt32, calCode: UInt8) -> BandwidthConfig {
         let cal = calCode & 0x0f
         if bandwidthHz >= 2_200_000 {
-            // Widest passband for 2.4+ MS/s wideband captures (ADS-B 2.4, Marine VHF, DAB+)
-            return BandwidthConfig(filtCode: 0x00, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+            return BandwidthConfig(reg0a: 0x10, reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
         } else if bandwidthHz >= 1_750_000 {
-            // Wide passband for 2.0 MS/s ADS-B / UAT
-            return BandwidthConfig(filtCode: min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+            return BandwidthConfig(reg0a: 0x10 | min(cal, 0x04), reg0b: 0x0f, ifHz: RTL2832Protocol.defaultIFHz)
+        } else if bandwidthHz >= 600_000 {
+            return BandwidthConfig(reg0a: 0x10 | cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
         } else {
-            // Standard calibrated passband centered on 3.570 MHz (FM, Weather, GMRS, AIS, APRS)
-            return BandwidthConfig(filtCode: cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
+            return BandwidthConfig(reg0a: 0x0f, reg0b: 0x8f, ifHz: 2_300_000)
         }
     }
 

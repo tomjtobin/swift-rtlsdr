@@ -166,10 +166,11 @@ final class SwiftRTLSDRTests: XCTestCase {
         XCTAssertEqual(adsb.reg0b, 0x0f)
         XCTAssertLessThanOrEqual(adsb.filtCode, 0x04)
         XCTAssertEqual(fm.reg0b, 0x6b)
-        XCTAssertEqual(fm.filtCode, 7)
-        XCTAssertEqual(ais.reg0b, 0x6b)
-        XCTAssertEqual(ais.filtCode, 7)
-        XCTAssertEqual(ais.ifHz, RTL2832Protocol.defaultIFHz)
+        XCTAssertEqual(fm.reg0a, 0x10 | 7)
+        XCTAssertEqual(fm.ifHz, RTL2832Protocol.defaultIFHz)
+        XCTAssertEqual(ais.reg0b, 0x8f)
+        XCTAssertEqual(ais.reg0a, 0x0f)
+        XCTAssertEqual(ais.ifHz, 2_300_000)
     }
 
     func testGainStepsLNAFirstAndMonotonic() {

@@ -18,26 +18,37 @@ private func computeIQStats(_ bytes: [UInt8]) -> (meanI: Double, meanQ: Double, 
     return (sumI / Double(n), sumQ / Double(n), sqrt(power / Double(n)))
 }
 
-/// Computes single-bin Goertzel/DFT power (dB relative to nearby noise bins) at `offsetHz`.
-private func carrierSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double, noiseDeltaHz: Double = 200_000) -> Double {
-    let n = min(bytes.count / 2, 16384)
-    guard n >= 1024 else { return 0 }
-    func binPower(_ hz: Double) -> Double {
+/// Computes averaged channel-band SNR (dB) using short Hann-windowed DFT frames (~3–6 kHz bin width)
+/// so FM voice modulation stays inside the signal bin at both 1.2 MS/s and 288 kS/s.
+private func channelSNRdB(_ bytes: [UInt8], sampleRate: Double, offsetHz: Double, noiseDeltaHz: Double) -> Double {
+    let totalSamples = bytes.count / 2
+    let frameLen = max(64, Int((sampleRate / 4500.0).rounded()))
+    guard totalSamples >= frameLen else { return 0 }
+    func bandPower(_ hz: Double) -> Double {
         let w = 2.0 * .pi * hz / sampleRate
-        var re = 0.0, im = 0.0
-        for k in 0..<n {
-            let i = Double(bytes[2 * k]) - 127.5
-            let q = Double(bytes[2 * k + 1]) - 127.5
-            let c = cos(w * Double(k))
-            let s = sin(w * Double(k))
-            re += i * c + q * s
-            im += q * c - i * s
+        var acc = 0.0
+        var frames = 0
+        var base = 0
+        while base + frameLen <= totalSamples {
+            var re = 0.0, im = 0.0
+            for k in 0..<frameLen {
+                let win = 0.5 - 0.5 * cos(2.0 * .pi * Double(k) / Double(frameLen))
+                let i = (Double(bytes[2 * (base + k)]) - 127.5) * win
+                let q = (Double(bytes[2 * (base + k) + 1]) - 127.5) * win
+                let c = cos(w * Double(k))
+                let s = sin(w * Double(k))
+                re += i * c + q * s
+                im += q * c - i * s
+            }
+            acc += (re * re + im * im) / Double(frameLen * frameLen)
+            frames += 1
+            base += frameLen
         }
-        return (re * re + im * im) / Double(n * n)
+        return acc / Double(max(1, frames))
     }
-    let sig = binPower(offsetHz)
-    let n1 = binPower(offsetHz - noiseDeltaHz)
-    let n2 = binPower(offsetHz + noiseDeltaHz)
+    let sig = bandPower(offsetHz)
+    let n1 = bandPower(offsetHz - noiseDeltaHz)
+    let n2 = bandPower(offsetHz + noiseDeltaHz)
     let noise = max(1e-9, 0.5 * (n1 + n2))
     return 10.0 * log10(max(1e-9, sig) / noise)
 }
@@ -72,7 +83,7 @@ func run() throws {
     let fmBlock = try sdr.readSync(count: 65_536)
     try check(fmBlock.count == 65_536, "FM read")
     let fmStats = computeIQStats(fmBlock)
-    let fmSNR = carrierSNRdB(fmBlock, sampleRate: Double(rate), offsetHz: 300_000)
+    let fmSNR = channelSNRdB(fmBlock, sampleRate: Double(rate), offsetHz: 300_000, noiseDeltaHz: 200_000)
     print(String(format: "FM 88.5 MHz block: %d bytes, mean=(%.2f, %.2f), rms=%.2f, +300kHz SNR=%.1f dB",
                  fmBlock.count, fmStats.meanI, fmStats.meanQ, fmStats.rms, fmSNR))
 
@@ -152,7 +163,7 @@ func run() throws {
         try check(rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr) == 0 && Int(nr) == tmp.count, "NOAA read")
         try check(rtlsdr_read_sync(cDev, &tmp, Int32(tmp.count), &nr) == 0 && Int(nr) == tmp.count, "NOAA read")
         let st = computeIQStats(tmp)
-        let snr = carrierSNRdB(tmp, sampleRate: Double(sr), offsetHz: off, noiseDeltaHz: 12_500)
+        let snr = channelSNRdB(tmp, sampleRate: Double(sr), offsetHz: off, noiseDeltaHz: 12_500)
         print(String(format: "  %@: actualRate=%u Hz, rms=%.2f, 162.400 MHz SNR=%.1f dB",
                      label, rtlsdr_get_sample_rate(cDev), st.rms, snr))
     }
