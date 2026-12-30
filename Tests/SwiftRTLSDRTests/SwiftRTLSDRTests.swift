@@ -253,7 +253,7 @@ final class SwiftRTLSDRTests: XCTestCase {
             productID: 0x2838,
             manufacturer: "Nooelec",
             product: "NESDR SMArt v5",
-            serial: "82342283"
+            serial: "00000001"
         )
         let dev = try RTLSDRDevice(info: info, transport: mock)
         XCTAssertEqual(dev.tunerKind, .r820t)
