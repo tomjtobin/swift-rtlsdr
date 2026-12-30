@@ -1,7 +1,7 @@
 import Foundation
 
 /// RTL2832U USB / SYS / DEMOD / I2C / GPIO register protocol.
-struct RTL2832Protocol {
+final class RTL2832Protocol {
     static let nominalCrystalHz: UInt64 = 28_800_000
     static let defaultIFHz: UInt64 = 3_570_000
 
@@ -48,6 +48,12 @@ struct RTL2832Protocol {
     ]
 
     let transport: USBTransport
+    private(set) var writeAttempts: UInt64 = 0
+
+    init(transport: USBTransport) {
+        self.transport = transport
+    }
+
     let timeoutMs: UInt32 = 500
 
     private func read(value: UInt16, index: UInt16, length: UInt16) throws -> [UInt8] {
@@ -59,6 +65,7 @@ struct RTL2832Protocol {
     }
 
     private func write(value: UInt16, index: UInt16, data: [UInt8]) throws {
+        writeAttempts &+= 1
         try transport.controlOut(wValue: value, wIndex: index | 0x10, data: data, timeoutMs: timeoutMs)
     }
 
@@ -69,6 +76,7 @@ struct RTL2832Protocol {
     func usbWriteU16(_ reg: UInt16, _ value: UInt16) throws {
         let lo = UInt8(value & 0xff)
         let hi = UInt8((value >> 8) & 0xff)
+        writeAttempts &+= 1
         try transport.controlOut(wValue: reg, wIndex: 0x110, data: [lo, hi], timeoutMs: timeoutMs)
     }
 
@@ -156,11 +164,13 @@ struct RTL2832Protocol {
     /// For low sample rates (225–300 kS/s), bit 27 (`0x0800_0000`) is mirrored by hardware into bit 28
     /// (`realRatio = ratio | ((ratio & 0x0800_0000) << 1)`), so `0x9f` must receive `0x0900` (not `0x1900`) for 288 kS/s.
     static func sampleRateRatio(for rateHz: UInt32, crystal: UInt64 = nominalCrystalHz) -> (ratio: UInt32, actualHz: UInt32) {
+        guard rateHz > 0 else { return (0, 0) }
         let raw = (crystal << 22) / UInt64(rateHz)
         let ratio = UInt32(truncatingIfNeeded: raw) & 0x0fff_fffc
         let realRatio = UInt64(ratio) | ((UInt64(ratio) & 0x0800_0000) << 1)
-        guard realRatio > 0 else { return (ratio, 0) }
-        let actual = UInt32((crystal << 22) / realRatio)
+        // Reject ratios whose high bits cannot be reconstructed by the demodulator.
+        guard realRatio > 0, realRatio == (raw & ~3),
+              let actual = UInt32(exactly: (crystal << 22) / realRatio) else { return (ratio, 0) }
         return (ratio, actual)
     }
 

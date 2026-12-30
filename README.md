@@ -13,6 +13,10 @@ If your receiver code already calls `rtlsdr_*` functions, the optional [C interf
   - Rafael Micro **R828D** (including RTL-SDR Blog V4 HF upconverter & notch filter switching)
 - **Features:** Frequency tuning, sample rate control (`225,001–300,000 S/s` and `900,001–3,200,000 S/s`), dynamic IF bandwidth (`setTunerBandwidth`), automatic and LNA-first manual gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
 
+### HD Radio reception
+
+With an R820T-family tuner, set the sample rate to 1,488,375 S/s and leave tuner bandwidth on automatic for NRSC-5 CU8 input. This selects a 2 MHz intermediate frequency and filter settings tested on the Nooelec SMArt v5. An explicit bandwidth of 1,488,375 Hz selects the same profile. Other bandwidths and R828D boards retain their existing filters. See [HD reception results](RELEASE.md#hd-radio-reception).
+
 ## Swift Usage
 ```swift
 import SwiftRTLSDR

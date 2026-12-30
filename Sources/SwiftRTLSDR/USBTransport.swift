@@ -43,7 +43,7 @@ public final class IOKitUSBTransport: USBTransport {
         guard count > 0 else { return [] }
         return (0..<min(count, 64)).map { i in
             let item = raw[i]
-            return RTLSDRDeviceInfo(
+            var info = RTLSDRDeviceInfo(
                 index: i,
                 locationID: item.location_id,
                 vendorID: item.vendor_id,
@@ -52,12 +52,22 @@ public final class IOKitUSBTransport: USBTransport {
                 product: Self.string(from: item.product),
                 serial: Self.string(from: item.serial)
             )
+            info.registryEntryID = item.entry_id
+            return info
         }
     }
 
-    public init(locationID: UInt32) throws {
+    public convenience init(locationID: UInt32) throws {
+        guard let info = Self.enumerateDevices().first(where: { $0.locationID == locationID }) else {
+            throw RTLSDRError.deviceNotFound
+        }
+        try self.init(info: info)
+    }
+
+    init(info: RTLSDRDeviceInfo) throws {
         var dev: OpaquePointer?
-        let rc = ciokit_usb_open(locationID, &dev)
+        let rc = ciokit_usb_open(info.locationID, info.vendorID, info.productID,
+                                 info.serial, info.registryEntryID, &dev)
         try Self.check(rc)
         guard let dev else { throw RTLSDRError.deviceNotFound }
         self.handle = dev

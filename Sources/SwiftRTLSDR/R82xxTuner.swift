@@ -93,9 +93,9 @@ final class R82xxTuner {
         try writeMany(com, Self.initAfterCal)
     }
 
-    func standby(using com: RTL2832Protocol) {
+    func standby(using com: RTL2832Protocol) throws {
         for (reg, val, mask) in Self.standbySequence {
-            try? write(com, reg: reg, value: val, mask: mask)
+            try write(com, reg: reg, value: val, mask: mask)
         }
     }
 
@@ -142,11 +142,10 @@ final class R82xxTuner {
     }
 
     /// Configures the R82xx internal IF bandpass filter (`R10` / `R11`) for `bandwidthHz`.
-    /// Returns the active IF center frequency in Hz (`3_570_000` Hz for standard/wideband modes,
-    /// `2_300_000` Hz for `< 600 kHz` narrowband modes such as `288 kS/s` AIS/APRS).
+    /// Returns the IF center in Hz for the demodulator and local oscillator.
     @discardableResult
     func setBandwidth(using com: RTL2832Protocol, bandwidthHz: UInt32) throws -> UInt64 {
-        let cfg = Self.bandwidthConfig(for: bandwidthHz, calCode: filCalCode)
+        let cfg = bandwidthConfig(for: bandwidthHz)
         // R10[4] = FILT_Q, R10[3:0] = FILT_CODE (0 = widest .. 15 = narrowest)
         try write(com, reg: 0x0a, value: cfg.reg0a & 0x1f, mask: 0x1f)
         // R11[7:5] = FILT_BW / narrow-mode control, R11[3:0] = HP_COR (0x0f = lowest HPF corner)
@@ -160,6 +159,16 @@ final class R82xxTuner {
         let reg0b: UInt8
         let ifHz: UInt64
         var filtCode: UInt8 { reg0a & 0x0f }
+    }
+
+    func bandwidthConfig(for bandwidthHz: UInt32) -> BandwidthConfig {
+        // The NRSC-5 CU8 rate uses a lower IF and a matched filter pair. Changing
+        // just the filter at 3.57 MHz can attenuate one of the digital sidebands.
+        // Keep the untested R828D path and other sample rates on existing profiles.
+        if kind == .r820t && bandwidthHz == 1_488_375 {
+            return BandwidthConfig(reg0a: 0x0b, reg0b: 0x8a, ifHz: 2_000_000)
+        }
+        return Self.bandwidthConfig(for: bandwidthHz, calCode: filCalCode)
     }
 
     /// Maps a requested IF bandwidth (Hz) to R820T/R820T2/R860 filter register values:
@@ -179,6 +188,16 @@ final class R82xxTuner {
             return BandwidthConfig(reg0a: 0x10 | cal, reg0b: 0x6b, ifHz: RTL2832Protocol.defaultIFHz)
         } else {
             return BandwidthConfig(reg0a: 0x0f, reg0b: 0x8f, ifHz: 2_300_000)
+        }
+    }
+
+    // Fine adjustment only affects the divider register, not PLL feasibility.
+    func validateRF(_ hz: UInt64, intermediate: UInt64) throws {
+        let offset = isBlogV4 && hz < RTL2832Protocol.nominalCrystalHz ? RTL2832Protocol.nominalCrystalHz : 0
+        guard hz <= 1_770_000_000,
+              (try? Self.computePLL(loHz: hz + offset + intermediate, crystalHz: crystalHz,
+                                    fine: 0, powerRef: 0)) != nil else {
+            throw RTLSDRError.invalidConfiguration("RF frequency outside PLL range")
         }
     }
 

@@ -29,7 +29,7 @@ The 29 nominal R82xx targets first appeared in [the initial SwiftRTLSDR revision
 
 Steve Markgraf's [2012 R820T measurements](https://steve-m.de/projects/rtl-sdr/gain_measurement/r820t/) cover individual stages. [Osmocom's tuner implementation](https://github.com/osmocom/rtl-sdr/blob/797f8143266d983c56d8f35d2d442527529dd8a5/src/tuner_r82xx.c#L921-L976) describes the measurement setup and alternates LNA and mixer increments. These measurements provide historical context for the C values. They do not validate SwiftRTLSDR's stage estimates or prescribe exactly 29 settings.
 
-The C shim maps the 29 legacy targets proportionally by step index onto the native LNA-first ladder (`0..540` tenths-dB, VGA 8) so existing C clients get matching ADC amplitudes across low, mid, and high gains, while reporting the requested C target on manual readback. Matching the advertised values does not guarantee identical register writes on every step.
+The C shim maps the 29 legacy targets proportionally by step index onto the native LNA-first ladder (`0..540` tenths-dB, VGA 8) and reports the requested C target on manual readback. This preserves the range of the control. ADC amplitude and sensitivity can differ substantially at the same advertised setting. See [receiver measurements](RELEASE.md#evidence-and-remaining-qualification).
 
 ## Interface boundary
 

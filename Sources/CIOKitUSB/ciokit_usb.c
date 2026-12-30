@@ -94,6 +94,7 @@ int ciokit_usb_list_rtlsdr(ciokit_usb_info_t *out_list, int max_count) {
             ciokit_usb_info_t *entry = &temp[found++];
             memset(entry, 0, sizeof(*entry));
             entry->location_id = read_u32_prop(service, CFSTR(kUSBDevicePropertyLocationID));
+            IORegistryEntryGetRegistryEntryID(service, &entry->entry_id);
             entry->vendor_id = vid;
             entry->product_id = pid;
             read_str_prop(service, CFSTR(kUSBVendorString), entry->manufacturer, sizeof(entry->manufacturer));
@@ -214,7 +215,8 @@ static int find_and_open_interface(ciokit_usb_dev_t *dev) {
     return opened ? CIOKIT_USB_OK : last_err;
 }
 
-int ciokit_usb_open(uint32_t location_id, ciokit_usb_dev_t **out_dev) {
+int ciokit_usb_open(uint32_t location_id, uint16_t vendor, uint16_t product,
+                    const char *serial, uint64_t entry_id, ciokit_usb_dev_t **out_dev) {
     if (!out_dev) return CIOKIT_USB_ERR_PARAM;
     *out_dev = NULL;
 
@@ -229,9 +231,19 @@ int ciokit_usb_open(uint32_t location_id, ciokit_usb_dev_t **out_dev) {
     io_service_t service;
     while ((service = IOIteratorNext(iter)) != 0) {
         uint32_t loc = read_u32_prop(service, CFSTR(kUSBDevicePropertyLocationID));
-        if (loc == location_id) {
-            target = service;
-            break;
+        if (loc == location_id && is_known_rtlsdr(vendor, product) &&
+            read_u32_prop(service, CFSTR(kUSBVendorID)) == vendor &&
+            read_u32_prop(service, CFSTR(kUSBProductID)) == product) {
+            // Check the exact service we retain, before issuing any device requests.
+            uint64_t current_id = 0;
+            char current_serial[128] = {0};
+            read_str_prop(service, CFSTR(kUSBSerialNumberString), current_serial, sizeof(current_serial));
+            if ((!entry_id || (IORegistryEntryGetRegistryEntryID(service, &current_id) == KERN_SUCCESS &&
+                               current_id == entry_id)) &&
+                (!serial || !*serial || strcmp(current_serial, serial) == 0)) {
+                target = service;
+                break;
+            }
         }
         IOObjectRelease(service);
     }
@@ -519,11 +531,15 @@ int ciokit_usb_read_bulk_async(
 
     // Only the owner thread touches the pipe during cancellation. Abort after
     // submission, and keep slots alive even if another source stops the loop.
-    int aborted = 0;
+    int abort_attempts = 0;
     while (state.in_flight > 0) {
-        if (!aborted && atomic_load(&dev->async_cancel)) {
-            (*dev->interface)->AbortPipe(dev->interface, dev->bulk_in_pipe);
-            aborted = 1;
+        if (abort_attempts < 3 && atomic_load(&dev->async_cancel)) {
+            kr = (*dev->interface)->AbortPipe(dev->interface, dev->bulk_in_pipe);
+            if (kr == kIOReturnSuccess) {
+                abort_attempts = 3;
+            } else if (++abort_attempts == 3 && !state.fatal_error) {
+                state.fatal_error = map_iokit_error(kr);
+            }
         }
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
     }

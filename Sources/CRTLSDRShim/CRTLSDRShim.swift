@@ -41,9 +41,8 @@ private final class ShimDeviceBox {
 
     /// Translates a legacy `librtlsdr` C gain target (`0...496` tenths-dB) onto the
     /// native LNA-first gain ladder (`0...540`) by matching its position in `compatibilityGains`
-    /// onto `device.supportedGainsTenthsDB`, so C clients receive consistent ADC amplitudes
-    /// across low, mid, and high gains while benefiting from LNA-first noise figure.
-    static func calibratedNativeGain(forCompatGain gain: Int, nativeSteps: [Int]) -> Int {
+    /// onto `device.supportedGainsTenthsDB`. Equal labels can produce different ADC levels.
+    static func mappedNativeGain(forCompatGain gain: Int, nativeSteps: [Int]) -> Int {
         guard !nativeSteps.isEmpty else { return max(0, gain) }
         if gain <= Int(compatibilityGains.first!) { return nativeSteps.first! }
         if gain >= Int(compatibilityGains.last!) { return nativeSteps.last! }
@@ -64,9 +63,9 @@ private final class ShimDeviceBox {
     }
 
     // Called with gainLock held. Keep C readback in the caller's units while
-    // mapping legacy C gain labels onto the calibrated native LNA-first ladder.
+    // mapping legacy C gain labels onto the native LNA-first ladder.
     func applyManualGain(_ gain: Int) throws {
-        let target = Self.calibratedNativeGain(forCompatGain: gain, nativeSteps: device.supportedGainsTenthsDB)
+        let target = Self.mappedNativeGain(forCompatGain: gain, nativeSteps: device.supportedGainsTenthsDB)
         try device.setGainMode(.manual(tenthsDB: target))
     }
 }

@@ -20,6 +20,7 @@ private final class MockUSBTransport: USBTransport {
     var sysRegisters: [UInt16: UInt8] = [:]
     var tunerAddress: UInt8 = 0x34
     var pllLocked = true
+    var failedReg: UInt16?
     var closed = false
     var syncPayload: [UInt8] = Array(repeating: 0x80, count: 1024)
     var asyncCancelled = false
@@ -39,6 +40,7 @@ private final class MockUSBTransport: USBTransport {
     }
 
     func controlOut(wValue: UInt16, wIndex: UInt16, data: [UInt8], timeoutMs: UInt32) throws {
+        if wValue == failedReg { throw RTLSDRError.timeout }
         if wIndex == 0x610, wValue == 0xa0 {
             address = Int(data[0])
             if data.count == 2 {
@@ -502,5 +504,164 @@ extension SwiftRTLSDRTests {
         try dev.setTestMode(false)
         XCTAssertEqual(mock.controlOuts.last?.data, [0x25])
         XCTAssertThrowsError(try dev.setBiasTee(true, gpio: 8))
+    }
+}
+
+extension SwiftRTLSDRTests {
+    func testFailedBandwidthRetuneRequiresPLLLockOnRetry() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let rf = try dev.setCenterFrequency(144_390_000)
+        mock.pllLocked = false
+        XCTAssertThrowsError(try dev.setSampleRate(288_000))
+        XCTAssertEqual(dev.sampleRateHz, 2_048_000)
+        XCTAssertEqual(dev.centerFrequencyHz, rf)
+        XCTAssertThrowsError(try dev.readSync(count: 512))
+        mock.controlIns.removeAll()
+        mock.pllLocked = true
+        XCTAssertEqual(try dev.setSampleRate(288_000), 288_000)
+        XCTAssertTrue(mock.controlIns.contains { $0.wValue == 0x34 && $0.length == 3 })
+        XCTAssertLessThan(abs(Int(dev.centerFrequencyHz) - 144_390_000), 1000)
+    }
+
+    func testFailedDirectModeRestoresTunerEvenForSameMode() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let rf = try dev.setCenterFrequency(100_000_000)
+        mock.failedReg = 0x1920
+        XCTAssertThrowsError(try dev.setDirectSampling(.iBranch))
+        XCTAssertEqual(dev.directSampling, .off)
+        mock.failedReg = nil
+        mock.controlOuts.removeAll()
+        try dev.setDirectSampling(.off)
+        XCTAssertTrue(mock.controlOuts.contains { $0.wValue == 0x0820 && $0.data == [0x4d] })
+        XCTAssertEqual(dev.centerFrequencyHz, rf)
+    }
+
+    func testRejectUnrepresentableRatioBeforeWriting() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.setCrystalFrequencies(rtl: 28_801_000, tunerHz: 28_800_000)
+        mock.controlOuts.removeAll()
+        XCTAssertThrowsError(try dev.setSampleRate(225_001))
+        XCTAssertEqual(dev.sampleRateHz, 2_048_000, accuracy: 9)
+        XCTAssertTrue(mock.controlOuts.isEmpty)
+        try dev.setCrystalFrequencies(rtl: 28_800_000, tunerHz: 0)
+        XCTAssertEqual(try dev.setSampleRate(225_001), 225_001)
+        XCTAssertThrowsError(try dev.setCrystalFrequencies(rtl: 28_801_000, tunerHz: 0))
+        XCTAssertEqual(dev.crystalFrequencies.rtl, 28_800_000)
+    }
+
+    func testRejectOutOfRangeLOWithoutChangingHardware() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.setSampleRate(288_000)
+        let rf = try dev.setCenterFrequency(1_767_000_000)
+        mock.controlOuts.removeAll()
+        XCTAssertThrowsError(try dev.setCenterFrequency(1_770_000_000))
+        XCTAssertThrowsError(try dev.setCenterFrequency(.max))
+        XCTAssertThrowsError(try dev.setSampleRate(2_048_000))
+        XCTAssertEqual(dev.centerFrequencyHz, rf)
+        XCTAssertTrue(mock.controlOuts.isEmpty)
+    }
+
+    func testCloseOnlyDisablesOwnedBiasPins() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        dev.close()
+        XCTAssertNil(mock.sysRegisters[0x3003])
+        let second = MockUSBTransport()
+        second.sysRegisters[0x3001] = 1
+        let other = try device(second)
+        try other.setBiasTee(true, gpio: 3)
+        XCTAssertEqual(second.sysRegisters[0x3001], 9)
+        other.close()
+        XCTAssertEqual(second.sysRegisters[0x3001], 1)
+        XCTAssertEqual(second.sysRegisters[0x3003], 8)
+    }
+}
+
+extension SwiftRTLSDRTests {
+    func testCShimRejectsRateOverflowAndRecoversAfterClockFailure() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let handle = registerDevice(dev)
+        defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
+        XCTAssertEqual(setClocks(handle, 28_801_000, 28_800_000), 0)
+        let before = rtlsdr_get_sample_rate(handle)
+        XCTAssertNotEqual(rtlsdr_set_sample_rate(handle, 225_001), 0)
+        XCTAssertEqual(rtlsdr_get_sample_rate(handle), before)
+        XCTAssertEqual(rtlsdr_set_center_freq(handle, 100_000_000), 0)
+        mock.pllLocked = false
+        XCTAssertNotEqual(setClocks(handle, 28_800_000, 28_799_000), 0)
+        XCTAssertEqual(dev.crystalFrequencies.rtl, 28_801_000)
+        XCTAssertEqual(dev.crystalFrequencies.tuner, 28_800_000)
+        mock.pllLocked = true
+        XCTAssertEqual(setClocks(handle, 28_800_000, 28_799_000), 0)
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 225_001), 0)
+    }
+
+    func testPartialReconfigurationCancelsReaderButInvalidArgumentDoesNot() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        try dev.readAsync { _, _ in
+            do {
+                _ = try dev.setCenterFrequency(.max)
+                XCTFail("invalid frequency accepted")
+            } catch { XCTAssertFalse(mock.asyncCancelled) }
+            mock.failedReg = 0x1920
+            do {
+                try dev.setDirectSampling(.iBranch)
+                XCTFail("injected failure ignored")
+            } catch { XCTAssertTrue(mock.asyncCancelled) }
+        }
+        mock.failedReg = nil
+        try dev.resetBuffer()
+        XCTAssertEqual(dev.directSampling, .off)
+    }
+}
+
+extension SwiftRTLSDRTests {
+    func testNRSC5ProfileScope() {
+        let tuner = R82xxTuner(kind: .r820t, isBlogV4: false)
+        let hd = tuner.bandwidthConfig(for: 1_488_375)
+        XCTAssertEqual(hd, .init(reg0a: 0x0b, reg0b: 0x8a, ifHz: 2_000_000))
+        for rate: UInt32 in [1_200_000, 1_488_374, 1_488_376, 2_400_000] {
+            XCTAssertEqual(tuner.bandwidthConfig(for: rate).ifHz, RTL2832Protocol.defaultIFHz)
+        }
+        for blog in [true, false] {
+            let other = R82xxTuner(kind: .r828d, isBlogV4: blog)
+            XCTAssertEqual(other.bandwidthConfig(for: 1_488_375).ifHz, RTL2832Protocol.defaultIFHz)
+        }
+    }
+
+    func testNRSC5RetunesLOAndDemodulatorTogether() throws {
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let handle = registerDevice(dev)
+        defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
+        XCTAssertEqual(rtlsdr_set_center_freq(handle, 96_500_000), 0)
+        func checkIF(_ hz: UInt64) {
+            let word = RTL2832Protocol.ifFrequencyWord(ifHz: hz, crystalHz: 28_800_000)
+            let writes = mock.controlOuts.filter { $0.wIndex == 0x11 && [0x1920, 0x1a20, 0x1b20].contains($0.wValue) }
+            XCTAssertEqual(writes.suffix(3).flatMap { $0.data }, [UInt8(word >> 16), UInt8(truncatingIfNeeded: word >> 8), UInt8(truncatingIfNeeded: word)])
+            XCTAssertTrue(mock.controlIns.contains { $0.wValue == 0x34 && $0.length == 3 })
+            XCTAssertLessThan(abs(Int(dev.centerFrequencyHz) - 96_500_000), 500)
+            mock.controlIns.removeAll()
+            mock.controlOuts.removeAll()
+        }
+        mock.controlIns.removeAll()
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 1_488_375), 0)
+        let regs = mock.controlOuts.filter { $0.wValue == 0x34 && $0.data.count == 2 }
+        XCTAssertEqual(regs.last { $0.data[0] == 10 }.map { $0.data[1] & 0x1f }, 0x0b)
+        XCTAssertEqual(regs.last { $0.data[0] == 11 }.map { $0.data[1] & 0xef }, 0x8a)
+        checkIF(2_000_000)
+        XCTAssertEqual(rtlsdr_set_tuner_bandwidth(handle, 2_400_000), 0)
+        checkIF(3_570_000)
+        XCTAssertEqual(rtlsdr_set_tuner_bandwidth(handle, 0), 0)
+        checkIF(2_000_000)
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
+        checkIF(2_300_000)
     }
 }

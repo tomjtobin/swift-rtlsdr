@@ -11,6 +11,7 @@ extern "C" {
 typedef struct ciokit_usb_dev ciokit_usb_dev_t;
 
 typedef struct {
+    uint64_t entry_id;
     uint32_t location_id;
     uint16_t vendor_id;
     uint16_t product_id;
@@ -37,7 +38,8 @@ typedef void (*ciokit_usb_async_cb_t)(const uint8_t *buf, uint32_t len, void *ct
 int ciokit_usb_list_rtlsdr(ciokit_usb_info_t *out_list, int max_count);
 
 // Open device by location_id (from ciokit_usb_list_rtlsdr) and claim bulk interface 0.
-int ciokit_usb_open(uint32_t location_id, ciokit_usb_dev_t **out_dev);
+int ciokit_usb_open(uint32_t location_id, uint16_t vendor, uint16_t product,
+                    const char *serial, uint64_t entry_id, ciokit_usb_dev_t **out_dev);
 
 // Release interface and close device.
 void ciokit_usb_close(ciokit_usb_dev_t *dev);

@@ -85,3 +85,68 @@ func qualify() throws {
     }
     print("20 reopen/stream/close cycles passed (callback and concurrent close)")
 }
+
+// Interactive, opt-in only. Never reuse a descriptor across a USB reattachment.
+func qualifyHotplug() throws {
+    guard let info = RTLSDRDevice.enumerateDevices().first else { throw RTLSDRError.deviceNotFound }
+    let mismatch = RTLSDRDeviceInfo(index: info.index, locationID: info.locationID,
+                                    vendorID: info.vendorID, productID: info.productID,
+                                    serial: info.serial + "-mismatch")
+    do {
+        let unexpected = try RTLSDRDevice(info: mismatch)
+        unexpected.close()
+        throw RTLSDRError.protocolViolation("mismatched serial accepted")
+    } catch RTLSDRError.deviceNotFound {}
+    print("Mismatched serial rejected.")
+    let original = try RTLSDRDevice(info: info)
+    defer { original.close() }
+    try original.setCenterFrequency(1090_000_000)
+    try original.resetBuffer()
+    var bytes = 0
+    do {
+        try original.readAsync { _, count in
+            if bytes == 0 { print("Streaming at 2.048 MS/s. Unplug the receiver now.") }
+            bytes += count
+        }
+        throw RTLSDRError.protocolViolation("unexpected clean stream termination")
+    } catch let error as RTLSDRError {
+        if case .protocolViolation = error { throw error }
+        // IOKit can deliver the failed transfer before the registry entry disappears.
+        let limit = ProcessInfo.processInfo.systemUptime + 2
+        while RTLSDRDevice.enumerateDevices().contains(info) {
+            guard ProcessInfo.processInfo.systemUptime < limit else { throw error }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        try check(bytes > 0, "no stream before disconnect")
+        print("Read ended after \(bytes) bytes with \(error)")
+    }
+    original.close()
+    print("Closed. Reconnect the same receiver to the same port.")
+    let deadline = ProcessInfo.processInfo.systemUptime + 180
+    while ProcessInfo.processInfo.systemUptime < deadline {
+        if let fresh = RTLSDRDevice.enumerateDevices().first(where: {
+            $0.locationID == info.locationID && $0.vendorID == info.vendorID &&
+            $0.productID == info.productID && $0.serial == info.serial
+        }) {
+            do {
+                let stale = try RTLSDRDevice(info: info)
+                stale.close()
+                throw RTLSDRError.protocolViolation("stale device descriptor accepted")
+            } catch RTLSDRError.deviceNotFound {}
+            let reopened = try RTLSDRDevice(info: fresh)
+            defer { reopened.close() }
+            try reopened.setCenterFrequency(1090_000_000)
+            try reopened.resetBuffer()
+            var received = 0
+            try reopened.readAsync { _, count in
+                received += count
+                if received >= 4_096_000 { reopened.cancelAsync() }
+            }
+            try check(received >= 4_096_000, "short stream after reconnect")
+            print("Stale descriptor rejected. Reopened and received \(received) bytes.")
+            return
+        }
+        Thread.sleep(forTimeInterval: 0.25)
+    }
+    throw RTLSDRError.timeout
+}

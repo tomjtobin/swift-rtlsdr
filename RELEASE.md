@@ -16,6 +16,12 @@ The public header covers all 37 function names in the Osmocom librtlsdr 2.0.3 he
 
 Swift manual gain now uses estimated LNA and mixer steps. To retain the former maximum setting, call `setStageGains(lna: 15, mixer: 15, vga: 8)`. The C interface preserves the 29 conventional targets and full-scale readback at 496.
 
+## Configuration and reconnects
+
+Opening a device checks the selected location, supported vendor and product IDs, and serial and registry entry ID when available. After a disconnect, close the old handle, enumerate again and open the new descriptor. Even the same receiver on the same port gets a new registry entry.
+
+A failed tuning change preserves the last committed settings. After a partial write the driver cancels any active stream and rebuilds the previous configuration before the next operation. Wait for the reader to return, retry the setting, reset the buffer and restart streaming. Recovery can itself fail if the PLL remains unlocked or USB is unavailable. Close and reopen in that case. Invalid frequencies and unrepresentable rates are rejected before programming. Close clears bias pins enabled through the handle.
+
 ## Streaming contract
 
 Call readAsync on a worker thread. It blocks while processing USB completions on that thread. Each buffer is borrowed until the callback returns. Copy samples before passing them to another queue. Keep callbacks short.
@@ -46,8 +52,66 @@ Tests/Compatibility/sandbox.sh
 
 The sandbox script signs a temporary application bundle with App Sandbox and USB access. The ordinary probe reports signal statistics for local stations. Those readings depend on the antenna and location. The short qualification checks a hardware byte counter for three seconds per rate, with a 5% throughput tolerance. Counter wrap makes losses of exactly 256 bytes or multiples invisible.
 
+For the separate interactive test, run `.build/release/rtlsdr-probe --hotplug`. Wait for the first buffer prompt, unplug the receiver, wait five seconds and reconnect on the same port. The probe waits up to three minutes for reattachment after the read terminates. A pass requires an interrupted read, rejection of the original descriptor, a fresh open, a 1090 MHz tune and at least 4,096,000 bytes from the new stream.
+
+To repeat the gain measurement on Apple Silicon, close other receiver clients and run each executable separately. Homebrew librtlsdr is needed only for comparison.
+
+```sh
+clang -ISources/CRTLSDR/include Tests/Compatibility/gain-sweep.c -L.build/release -lSwiftRTLSDRCompat -Wl,-rpath,"$PWD/.build/release" -o .build/sweep-swift
+clang -I/opt/homebrew/include Tests/Compatibility/gain-sweep.c -L/opt/homebrew/lib -lrtlsdr -o .build/sweep-homebrew
+.build/sweep-swift > .build/swift.csv
+.build/sweep-homebrew > .build/homebrew.csv
+```
+
 ## Evidence and remaining qualification
 
 On an Apple Silicon Mac with a Nooelec NESDR SMArt v5, short runs showed zero observed counter discontinuities at 288 kS/s and 1.2, 2.048 and 2.4 MS/s. Each run included 100 stream/cancel cycles and 20 reopen/close cycles across callback and concurrent teardown. The signed sandbox probe and C and C++ hardware clients passed. EEPROM write coverage uses a mock only.
 
-Before tagging 1.0, record the deferred 24-hour 2.048 MS/s soak, memory and CPU trends, extended cycling, physical unplug recovery, and comparative sensitivity and decoding against librtlsdr. Verify conventional R828D and Blog V4 hardware separately. The sandbox check does not establish App Store approval. See [PROVENANCE.md](PROVENANCE.md) and [NOTICE](NOTICE) for the register references and gain model. A commercial distribution review should independently verify source provenance and downstream licenses.
+Additional checks on a Nooelec NESDR SMArt v5 with revision `9153a91` found one early counter discontinuity at byte 3,760 at 1.2 MS/s. Two full reruns passed. A separate one-second comparison at 288,000, 1,200,000, 1,488,375, 2,000,000, 2,048,000, 2,083,334 and 2,400,000 S/s observed no counter gaps with either driver.
+
+Before the HD filter change, the [gain sweep](Tests/Compatibility/nooelec-v5.csv) used the same receiver and antenna sequentially, Swift first and Homebrew librtlsdr second. Input was live RF of unknown power. At each of the 29 ascending C gain settings the test reset the buffer, discarded two 65,536-byte reads and measured the third. RMS is per byte about 127.5. Span is maximum minus minimum. Clipping counts samples at 0 or 255. No I/Q or audio was saved.
+
+At gain 496, KDFC at 90.3 MHz and 1,488,375 S/s measured 14.91 versus 47.25 RMS counts. At 1090 MHz and 2.4 MS/s the values were 3.73 and 3.79. Two 15-second windows per driver in Swift, Homebrew, Homebrew, Swift order yielded 8, 9, 6 and 1 valid DF17 frames respectively. Traffic varied between windows. These measurements cannot establish calibrated sensitivity or a universal gain correction.
+
+After the configuration and USB identity changes, all 25 tests passed in release and strict concurrency builds. Short qualification measured 285,965, 1,197,044, 2,045,083 and 2,396,901 S/s with zero observed gaps. The 100 cancellations, 20 reopen cycles, both hardware clients and the signed sandbox check passed.
+
+A [second sweep](Tests/Compatibility/nooelec-v5-repeat.csv) after the fixes measured 26.13 versus 92.53 RMS counts on KDFC at 496. Homebrew clipped 13,750 of 65,536 bytes. At 1090 MHz the readings were 16.30 and 16.66. ADC level alone is a poor proxy for decode quality.
+
+Before the HD filter change, in sequential 14-second muted KDFC trials using the same ADSBMap decoder, Homebrew reached HD1 stereo in three of three trials. Swift reached FM stereo and RDS. Two default Swift trials and trials with 2.0 and 2.4 MHz tuner bandwidth did not reach HD1 audio. Of five explicit Swift stage settings (LNA/mixer/VGA 10/10/8, 12/12/8, 8/12/10, 13/13/8 and 14/14/8), only 12/12/8 reached digital stereo and fell back twice. Keep the existing gain mapping until controlled measurements establish a reliable improvement.
+
+The Nooelec NESDR SMArt v5 passed one physical unplug and reconnect cycle with `--hotplug`. The probe rejected a mismatched serial before opening. At 2.048 MS/s the read ended with `disconnected` after 880,017,408 bytes. The probe closed the old handle, rejected the stale descriptor after reattachment, opened the freshly enumerated receiver, tuned to 1090 MHz and received 4,194,304 bytes before exiting successfully.
+
+Before tagging 1.0, record the deferred 24-hour 2.048 MS/s soak, memory and CPU trends, extended cycling, and comparative sensitivity and decoding against librtlsdr. Verify conventional R828D and Blog V4 hardware separately. The sandbox check does not establish App Store approval. See [PROVENANCE.md](PROVENANCE.md) and [NOTICE](NOTICE) for the register references and gain model. A commercial distribution review should independently verify source provenance and downstream licenses.
+
+
+## HD Radio reception
+
+The R820T family now uses a 2 MHz IF for the 1,488,375 Hz bandwidth selected by NRSC-5 CU8 reception. The driver programs R10 with 0x0b under mask 0x1f and R11 with 0x8a under mask 0xef. These values came from live receiver experiments. See the [R820T2 register description, pages 7–8](https://www.rtl-sdr.com/wp-content/uploads/2016/12/R820T2_Register_Description.pdf#page=7) for the filter controls. Tuning and preflight validation share the same profile. Switching profiles updates both the tuner local oscillator and demodulator IF.
+
+On a Nooelec NESDR SMArt v5, tests varied tracking codes 0x24, 0x34 and 0x44, LNA and mixer stages, filter codes and IF. The tracking changes alone made little difference in the sampled settings. A 2.3 MHz IF with 0x0f/0x8f failed to acquire 96.5 in 13 seconds. The 2 MHz profile acquired both stations with the original tracking and gain algorithms. No station-specific overrides are used.
+
+Each trial used one receiver, a muted ADSBMap helper and the same NRSC-5 decoder. The measurement starts at helper launch. HD1 time is the sum of intervals between HD1 selection and FM fallback or trial end. A fallback counts a switch back to analog after HD1 acquisition. Live signal conditions and automatically selected gains can vary across sequential trials.
+
+| Configuration | Station | Trial | First HD1 | Time on HD1 | FM fallbacks |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Previous Swift profile | 96.5 | 15 s | 10.91 s | 1.47 s | 2 |
+| Previous Swift profile | KDFC 90.3 | 15 s | None | 0 s | 0 |
+| Homebrew reference, original gain search | 96.5 | 15 s | 5.34 s | 9.66 s | 0 |
+| Homebrew reference, original gain search | KDFC 90.3 | 15 s | 3.88 s | 11.12 s | 0 |
+| New IF, original gain search | 96.5 | 30 s | 4.85 s | 25.15 s | 0 |
+| New IF, original gain search | KDFC 90.3 | 30 s | 4.64 s | 5.66 s | 1 |
+| New IF, revised ADSBMap gain search | 96.5 | 60 s | 3.91 s | 56.09 s | 0 |
+| New IF, revised ADSBMap gain search | KDFC 90.3 | 60 s | 3.91 s | 56.09 s | 0 |
+
+The 30-second KDFC trial selected the highest gain and lost sync. The updated ADSBMap helper flushes the FIFO after each candidate gain, discards a settling block and chooses the highest gain with a measured peak-to-peak byte span below 72 instead of 128. The 60-second tests used the signed helper with volume zero. Neither reported a sync loss. The driver's gain mapping is unchanged. Other clients using the driver will need to manage their own gain selection.
+
+A second comparison used the revised gain search on both drivers. ADSBMap's `Radio/test-hd-hold.py` ran 96.5 then 90.3 MHz without reopening the handle, 25 seconds per station. Homebrew librtlsdr 2.0.3 ran first. Both produced nonzero decoded peaks on both stations.
+
+| Driver | Station | First HD1 | Time on HD1 | FM fallbacks | Sync losses |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Homebrew | 96.5 | 5.05 s | 19.95 s | 0 | 0 |
+| Homebrew | KDFC 90.3 | 3.01 s | 21.70 s | 1 | 1 |
+| SwiftRTLSDR | 96.5 | 3.78 s | 21.22 s | 0 | 0 |
+| SwiftRTLSDR | KDFC 90.3 | 3.23 s | 21.77 s | 0 | 0 |
+
+The Swift build passed the zero-loss check in this short comparison. These trials do not establish long-term reliability or an advantage over librtlsdr across other stations, tuners or reception conditions.

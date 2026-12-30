@@ -10,6 +10,8 @@ public final class RTLSDRDevice: @unchecked Sendable {
     private let transport: USBTransport
     private let com: RTL2832Protocol
     private var tuner: R82xxTuner!
+    private var needsRecovery = false
+    private var enabledBiasPins: Set<UInt8> = []
     private var isOpen = true
     private var requestedRF: UInt64?
     private var directRF: UInt64 = 0
@@ -62,7 +64,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     /// Opens a specific enumerated RTL-SDR device.
     public convenience init(info: RTLSDRDeviceInfo) throws {
-        let transport = try IOKitUSBTransport(locationID: info.locationID)
+        let transport = try IOKitUSBTransport(info: info)
         do {
             try self.init(info: info, transport: transport)
         } catch {
@@ -119,7 +121,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     private func applyDemodPathLocked() throws {
         if config.directSampling != .off {
-            tuner.standby(using: com)
+            try tuner.standby(using: com)
             try com.demodWrite(page: 1, reg: 0xb1, value: 0x1a, width: 1)
             try com.demodWrite(page: 0, reg: 0x08, value: 0xcd, width: 1)
             try com.demodWrite(page: 1, reg: 0x15, value: 0x00, width: 1)
@@ -142,13 +144,23 @@ public final class RTLSDRDevice: @unchecked Sendable {
         guard actual > 0, abs(Int(actual) - Int(hz)) < 10 else {
             throw RTLSDRError.invalidConfiguration("rate outside crystal range")
         }
+        if config.tunerBandwidthHz == 0 && config.directSampling == .off {
+            try validateBandwidthLocked(actual)
+        }
         try com.demodWrite(page: 1, reg: 0x9f, value: UInt16((ratio >> 16) & 0xffff), width: 2)
         try com.demodWrite(page: 1, reg: 0xa1, value: UInt16(ratio & 0xffff), width: 2)
         try com.softResetDemod()
-        requestedRate = hz
-        config.sampleRateHz = actual
         if config.tunerBandwidthHz == 0 && config.directSampling == .off {
             try applyTunerBandwidthLocked(actual)
+        }
+        requestedRate = hz
+        config.sampleRateHz = actual
+    }
+
+    private func validateBandwidthLocked(_ hz: UInt32) throws {
+        if let requestedRF {
+            let next = tuner.bandwidthConfig(for: hz)
+            try tuner.validateRF(requestedRF, intermediate: next.ifHz)
         }
     }
 
@@ -183,7 +195,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     @discardableResult
     public func setSampleRate(_ hz: UInt32) throws -> UInt32 {
-        try withOpenLock {
+        try configure {
             try applySampleRateLocked(hz)
             return config.sampleRateHz
         }
@@ -191,7 +203,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     @discardableResult
     public func setCenterFrequency(_ hz: UInt64) throws -> UInt64 {
-        try withOpenLock { try tuneLocked(hz) }
+        try configure { try tuneLocked(hz) }
     }
 
     private func tuneLocked(_ hz: UInt64) throws -> UInt64 {
@@ -202,7 +214,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
             directRF = hz
             config.centerFrequencyHz = (((hz << 22) / rtlClock) * rtlClock) >> 22
         } else {
-            guard hz <= 1_770_000_000 else { throw RTLSDRError.invalidConfiguration("RF frequency") }
+            try tuner.validateRF(hz, intermediate: tuner.ifHz)
             let actual = try com.withI2CGate { try tuner.tune(using: com, rfHz: hz) }
             try applyIFLocked(ifHz: tuner.ifHz)
             requestedRF = hz
@@ -224,9 +236,11 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     /// Sets the tuner IF filter bandwidth in Hz, or `0` for automatic tracking of `sampleRateHz`.
     public func setTunerBandwidth(_ hz: UInt32) throws {
-        try withOpenLock {
+        try configure {
             if config.directSampling == .off {
-                try applyTunerBandwidthLocked(hz == 0 ? config.sampleRateHz : hz)
+                let bandwidth = hz == 0 ? config.sampleRateHz : hz
+                try validateBandwidthLocked(bandwidth)
+                try applyTunerBandwidthLocked(bandwidth)
             }
             config.tunerBandwidthHz = hz
         }
@@ -238,7 +252,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
                 throw RTLSDRError.invalidConfiguration("stage gain codes must be in 0...15 (got lna=\(lna), mixer=\(mixer), vga=\(vga))")
             }
         }
-        try withOpenLock {
+        try configure {
             if config.directSampling == .off {
                 try com.withI2CGate { try tuner.setGain(using: com, mode: mode) }
             }
@@ -268,7 +282,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
 
     /// Enables or disables R82xx fractional-N PLL dithering (helps suppress spurs on narrowband signals).
     public func setDithering(_ enabled: Bool) throws {
-        try withOpenLock {
+        try configure {
             if config.directSampling == .off {
                 try com.withI2CGate { try tuner.setDithering(using: com, enabled: enabled) }
             }
@@ -277,20 +291,24 @@ public final class RTLSDRDevice: @unchecked Sendable {
     }
 
     public func setDigitalAGC(_ enabled: Bool) throws {
-        try withOpenLock {
+        try configure {
             try com.demodWrite(page: 0, reg: 0x19, value: config.testModeEnabled ? 3 : (enabled ? 0x25 : 0x05), width: 1)
             config.digitalAGCEnabled = enabled
         }
+    }
+
+    private func applyPPMLocked(_ ppm: Int) throws {
+        let word = RTL2832Protocol.ppmCorrectionWord(ppm: ppm)
+        try com.demodWrite(page: 1, reg: 0x3e, value: (word >> 8) & 0x3f, width: 1)
+        try com.demodWrite(page: 1, reg: 0x3f, value: word & 0xff, width: 1)
     }
 
     public func setPPMCorrection(_ ppm: Int) throws {
         guard (-488...488).contains(ppm) else {
             throw RTLSDRError.invalidConfiguration("PPM \(ppm) out of range (-488...488)")
         }
-        try withOpenLock {
-            let word = RTL2832Protocol.ppmCorrectionWord(ppm: ppm)
-            try com.demodWrite(page: 1, reg: 0x3e, value: (word >> 8) & 0x3f, width: 1)
-            try com.demodWrite(page: 1, reg: 0x3f, value: word & 0xff, width: 1)
+        try configure {
+            try applyPPMLocked(ppm)
             tuner.crystalHz = RTL2832Protocol.correctedCrystalHz(ppm: ppm, base: tunerBase)
             config.ppmCorrection = ppm
             try retuneLocked()
@@ -300,13 +318,16 @@ public final class RTLSDRDevice: @unchecked Sendable {
     public func setBiasTee(_ enabled: Bool, gpio: UInt8 = 0) throws {
         guard gpio < 8 else { throw RTLSDRError.invalidConfiguration("GPIO index") }
         try withOpenLock {
+            // A failure can occur after the latch write. Keep the pin owned until cleared.
+            if enabled { enabledBiasPins.insert(gpio) }
             try com.setGPIO(pin: gpio, high: enabled)
+            if !enabled { enabledBiasPins.remove(gpio) }
             if gpio == 0 { config.biasTeeEnabled = enabled }
         }
     }
 
     public func setTestMode(_ enabled: Bool) throws {
-        try withOpenLock {
+        try configure {
             let value: UInt16 = enabled ? 3 : (config.digitalAGCEnabled ? 0x25 : 5)
             try com.demodWrite(page: 0, reg: 0x19, value: value, width: 1)
             config.testModeEnabled = enabled
@@ -322,8 +343,9 @@ public final class RTLSDRDevice: @unchecked Sendable {
               tunerHz == 0 || (16_000_000...32_000_000).contains(tunerHz) else {
             throw RTLSDRError.invalidConfiguration("crystal frequency")
         }
-        try withOpenLock {
+        try configure {
             let base = rtl == 0 ? rtlBase : UInt64(rtl)
+            guard directRF < base else { throw RTLSDRError.invalidConfiguration("direct sampling frequency") }
             let ratio = RTL2832Protocol.sampleRateRatio(for: requestedRate, crystal: base)
             guard abs(Int(ratio.actualHz) - Int(requestedRate)) < 10 else {
                 throw RTLSDRError.invalidConfiguration("rate outside crystal range")
@@ -364,25 +386,62 @@ public final class RTLSDRDevice: @unchecked Sendable {
     }
 
     public func setDirectSampling(_ mode: DirectSamplingMode) throws {
-        try withOpenLock {
+        try configure {
             guard mode != config.directSampling else { return }
-            let previous = config
-            var restored = false
-            defer { if !restored { config = previous } }
-            config.directSampling = mode
-            try com.withI2CGate {
-                if mode == .off {
-                    try tuner.initialize(using: com)
-                    try tuner.setGain(using: com, mode: config.gainMode)
-                    try tuner.setDithering(using: com, enabled: config.ditheringEnabled)
-                    let bw = config.tunerBandwidthHz
-                    _ = try tuner.setBandwidth(using: com, bandwidthHz: bw == 0 ? config.sampleRateHz : bw)
-                }
-                try applyDemodPathLocked()
+            if mode == .off {
+                try validateBandwidthLocked(config.tunerBandwidthHz == 0 ? config.sampleRateHz : config.tunerBandwidthHz)
             }
+            config.directSampling = mode
+            try restorePathLocked()
             try retuneLocked()
-            restored = true
         }
+    }
+
+    private func restorePathLocked() throws {
+        try com.withI2CGate {
+            if config.directSampling == .off {
+                try tuner.initialize(using: com)
+                try tuner.setGain(using: com, mode: config.gainMode)
+                try tuner.setDithering(using: com, enabled: config.ditheringEnabled)
+                let bw = config.tunerBandwidthHz
+                try tuner.setBandwidth(using: com, bandwidthHz: bw == 0 ? config.sampleRateHz : bw)
+            }
+            try applyDemodPathLocked()
+        }
+    }
+
+    // The lock hides tentative settings. After a partial transfer, software rollback
+    // alone cannot restore the PLL, IF or register shadow. Replay before any more I/O.
+    private func configure<T>(_ change: () throws -> T) throws -> T {
+        try withOpenLock {
+            let writes = com.writeAttempts
+            let previous = config
+            let clocks = (rtlBase, tunerBase, tuner.crystalHz)
+            let targets = (requestedRate, requestedRF, directRF)
+            do {
+                return try change()
+            } catch {
+                config = previous
+                (rtlBase, tunerBase, tuner.crystalHz) = clocks
+                (requestedRate, requestedRF, directRF) = targets
+                guard writes != com.writeAttempts else { throw error }
+                needsRecovery = true
+                if reader != nil {
+                    cancelling = true
+                    transport.cancelAsync()
+                }
+                throw error
+            }
+        }
+    }
+
+    private func recoverLocked() throws {
+        guard reader == nil else { throw RTLSDRError.accessDenied }
+        try restorePathLocked()
+        try applyPPMLocked(config.ppmCorrection)
+        try applySampleRateLocked(requestedRate)
+        try retuneLocked()
+        needsRecovery = false
     }
 
     public func resetBuffer() throws {
@@ -468,10 +527,10 @@ public final class RTLSDRDevice: @unchecked Sendable {
     private func finishCloseLocked() {
         closed = true
         try? com.resetAndEnableBulkEndpoint(enabled: false)
-        try? com.setGPIO(pin: 0, high: false)
+        for pin in enabledBiasPins { try? com.setGPIO(pin: pin, high: false) }
         if let tuner {
             try? com.withI2CGate {
-                tuner.standby(using: com)
+                try? tuner.standby(using: com)
             }
         }
         try? com.sysWrite(0x3000, 0x20)
@@ -482,6 +541,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard isOpen else { throw RTLSDRError.closed }
+        if needsRecovery { try recoverLocked() }
         return try body()
     }
 }

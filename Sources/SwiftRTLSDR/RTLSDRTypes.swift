@@ -34,6 +34,7 @@ public enum RTLSDRError: Error, LocalizedError, Equatable, Sendable {
 /// Attached RTL-SDR USB device descriptor.
 public struct RTLSDRDeviceInfo: Equatable, Hashable, Sendable, Identifiable {
     public let index: Int
+    internal var registryEntryID: UInt64 = 0
     public let locationID: UInt32
     public let vendorID: UInt16
     public let productID: UInt16
