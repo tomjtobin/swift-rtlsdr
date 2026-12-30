@@ -61,6 +61,17 @@ The C header defines `SWIFT_RTLSDR_PROFILES`. Use
 `swift_rtlsdr_get_if`, `swift_rtlsdr_get_stages`, and
 `swift_rtlsdr_measure` with buffers already owned by the caller.
 
+### Why these controls exist (design history)
+
+Early versions of SwiftRTLSDR exposed only the traditional single-knob gain control and automatic sample-rate-coupled IF bandwidth. Bringing up a multi-band macOS receiver (`ADSBMap`) on a Nooelec NESDR SMArt v5 in an urban FM/VHF environment exposed four limits of that model and drove the addition of `IFProfile`, stage readback, and `SignalMeasurement`:
+
+1. **Sample-rate defaults didn't fit every RF environment:** At 1,488,375 S/s, the initial wide IF profile let nearby FM stations overload the front end and bury NRSC-5 digital sidebands (which sit ~20 dB below the analog FM carrier), even when analog FM and RDS sounded clean. Similarly, on 162 MHz AIS, distant shore stations were masked under wider or higher-LNA defaults. Narrowing the R820T IF filter fixed both, but changing the filter requires moving the analog filter registers, tuner LO, and RTL2832U digital downconverter together while keeping the client's sample rate unchanged — hence matched `IFProfile` presets (`.medium` 2.0 MHz for NRSC-5/AIS, `.low` 1.525 MHz as an adjacent-channel fallback, `.narrow` 2.30 MHz, and `.wide` 3.57 MHz for wideband modes like ADS-B, DAB+, and Marine VHF).
+2. **One nominal gain label hides stage distribution:** Two drivers or gain tables can advertise the same dB target (for example, `49.6 dB` or `20.7 dB`) while allocating LNA, Mixer, and IF VGA very differently — producing large differences in ADC level, noise figure, and third-order intermodulation. Adding `stageGains` readback alongside `setStageGains(lna:mixer:vga:)` lets a client start from a normal manual gain search, inspect the committed stage codes, and make surgical single-stage adjustments (such as transferring one LNA step to the mixer or VGA under high BER, or holding fixed RF/mixer stages `14/8` while adapting VGA on AIS).
+3. **ADC headroom has to be measured directly:** Hardware AGC pumps on strong out-of-band signals, and on urban FM an adjacent carrier can degrade digital MER well before raw bytes hit `0` or `255`. `SignalMeasurement` (`swift_rtlsdr_measure`) provides a lightweight, allocation-free span, RMS, and rail-byte check so clients can run settled-block gain probes during tuning and monitor clipping continuously without duplicating IQ math across Swift and C.
+4. **Driver primitives vs. application policy:** Different radio services optimize opposite goals — ADS-B minimizes burst clipping (`< 5%` above −3 dBFS), AIS maximizes weak shore-station reception without pager overload, and NRSC-5 maximizes MER/minimizes P1 BER while protecting the −20 dB sidebands. Rather than hardcoding antenna- or location-specific gains inside the driver, SwiftRTLSDR provides deterministic hardware primitives and honest readback so each client can run goal-driven adaptive tuning and cache confirmed settings locally per device serial number.
+
+See [live HD Radio and IF selection measurements](RELEASE.md#hd-radio-reception) for the hardware trials that validated these profiles.
+
 ## Swift Usage
 ```swift
 import SwiftRTLSDR
@@ -102,6 +113,10 @@ See the [1.0 release notes](RELEASE.md) for compatibility limits, callback owner
 swift test
 swift run rtlsdr-probe
 ```
+
+## Development Note
+
+This library was built with the aid of AI, with hardware verification and live RF testing performed on physical RTL-SDR receivers (Nooelec NESDR SMArt v5) on Apple Silicon. See [PROVENANCE.md](PROVENANCE.md) and [RELEASE.md](RELEASE.md) for register references, design decisions, and measurement records.
 
 ## License
 Apache License, Version 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
