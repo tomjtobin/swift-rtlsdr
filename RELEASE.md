@@ -77,7 +77,7 @@ After the configuration and USB identity changes, all 25 tests passed in release
 
 A [second sweep](Tests/Compatibility/nooelec-v5-repeat.csv) after the fixes measured 26.13 versus 92.53 RMS counts on KDFC at 496. Homebrew clipped 13,750 of 65,536 bytes. At 1090 MHz the readings were 16.30 and 16.66. ADC level alone is a poor proxy for decode quality.
 
-Before the HD filter change, in sequential 14-second muted KDFC trials using the same ADSBMap decoder, Homebrew reached HD1 stereo in three of three trials. Swift reached FM stereo and RDS. Two default Swift trials and trials with 2.0 and 2.4 MHz tuner bandwidth did not reach HD1 audio. Of five explicit Swift stage settings (LNA/mixer/VGA 10/10/8, 12/12/8, 8/12/10, 13/13/8 and 14/14/8), only 12/12/8 reached digital stereo and fell back twice. Keep the existing gain mapping until controlled measurements establish a reliable improvement.
+Before the HD filter change, in sequential 14-second muted KDFC trials using the same NRSC-5 test decoder, Homebrew reached HD1 stereo in three of three trials. Swift reached FM stereo and RDS. Two default Swift trials and trials with 2.0 and 2.4 MHz tuner bandwidth did not reach HD1 audio. Of five explicit Swift stage settings (LNA/mixer/VGA 10/10/8, 12/12/8, 8/12/10, 13/13/8 and 14/14/8), only 12/12/8 reached digital stereo and fell back twice. Keep the existing gain mapping until controlled measurements establish a reliable improvement.
 
 The Nooelec NESDR SMArt v5 passed one physical unplug and reconnect cycle with `--hotplug`. The probe rejected a mismatched serial before opening. At 2.048 MS/s the read ended with `disconnected` after 880,017,408 bytes. The probe closed the old handle, rejected the stale descriptor after reattachment, opened the freshly enumerated receiver, tuned to 1090 MHz and received 4,194,304 bytes before exiting successfully.
 
@@ -90,7 +90,7 @@ The R820T family now uses a 2 MHz IF for the 1,488,375 Hz bandwidth selected by 
 
 On a Nooelec NESDR SMArt v5, tests varied tracking codes 0x24, 0x34 and 0x44, LNA and mixer stages, filter codes and IF. The tracking changes alone made little difference in the sampled settings. A 2.3 MHz IF with 0x0f/0x8f failed to acquire 96.5 in 13 seconds. The 2 MHz profile acquired both stations with the original tracking and gain algorithms. No station-specific overrides are used.
 
-Each trial used one receiver, a muted ADSBMap helper and the same NRSC-5 decoder. The measurement starts at helper launch. HD1 time is the sum of intervals between HD1 selection and FM fallback or trial end. A fallback counts a switch back to analog after HD1 acquisition. Live signal conditions and automatically selected gains can vary across sequential trials.
+Each trial used one receiver, a muted test client and the same NRSC-5 decoder. The measurement starts at client launch. HD1 time is the sum of intervals between HD1 selection and FM fallback or trial end. A fallback counts a switch back to analog after HD1 acquisition. Live signal conditions and automatically selected gains can vary across sequential trials.
 
 | Configuration | Station | Trial | First HD1 | Time on HD1 | FM fallbacks |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -100,12 +100,12 @@ Each trial used one receiver, a muted ADSBMap helper and the same NRSC-5 decoder
 | Homebrew reference, original gain search | KDFC 90.3 | 15 s | 3.88 s | 11.12 s | 0 |
 | New IF, original gain search | 96.5 | 30 s | 4.85 s | 25.15 s | 0 |
 | New IF, original gain search | KDFC 90.3 | 30 s | 4.64 s | 5.66 s | 1 |
-| New IF, revised ADSBMap gain search | 96.5 | 60 s | 3.91 s | 56.09 s | 0 |
-| New IF, revised ADSBMap gain search | KDFC 90.3 | 60 s | 3.91 s | 56.09 s | 0 |
+| New IF, revised client gain search | 96.5 | 60 s | 3.91 s | 56.09 s | 0 |
+| New IF, revised client gain search | KDFC 90.3 | 60 s | 3.91 s | 56.09 s | 0 |
 
-The 30-second KDFC trial selected the highest gain and lost sync. The updated ADSBMap helper flushes the FIFO after each candidate gain, discards a settling block and chooses the highest gain with a measured peak-to-peak byte span below 72 instead of 128. The 60-second tests used the signed helper with volume zero. Neither reported a sync loss. The driver's gain mapping is unchanged. Other clients using the driver will need to manage their own gain selection.
+The 30-second KDFC trial selected the highest gain and lost sync. The updated test client flushes the FIFO after each candidate gain, discards a settling block and chooses the highest gain with a measured peak-to-peak byte span below 72 instead of 128. The 60-second tests ran muted. Neither reported a sync loss. The driver's gain mapping is unchanged. Clients using the driver will need to manage their own gain selection.
 
-A second comparison used the revised gain search on both drivers. ADSBMap's `Radio/test-hd-hold.py` ran 96.5 then 90.3 MHz without reopening the handle, 25 seconds per station. Homebrew librtlsdr 2.0.3 ran first. Both produced nonzero decoded peaks on both stations.
+A second comparison used the revised gain search on both drivers, tuning 96.5 then 90.3 MHz without reopening the handle for 25 seconds per station. Homebrew librtlsdr 2.0.3 ran first. Both produced nonzero decoded peaks on both stations.
 
 | Driver | Station | First HD1 | Time on HD1 | FM fallbacks | Sync losses |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -120,7 +120,7 @@ The Swift build passed the zero-loss check in this short comparison. These trial
 
 ### HD Radio at two intermediate frequencies
 
-[Trial measurements](Tests/Compatibility/nooelec-v5-hd-if.csv) use one NESDR SMArt v5, its existing antenna, muted ADSBMap reception, and 1,488,375 S/s. Receiver trials were sequential. A temporary SwiftRTLSDR build varied the tuner and demodulator IF together. Only measurements were saved. The first eight 18-second trials kept R10/R11 at 0x0b/0x8a and used the app's gain search, reversing the order per station on the second pass.
+[Trial measurements](Tests/Compatibility/nooelec-v5-hd-if.csv) use one NESDR SMArt v5, its existing antenna, a muted NRSC-5 test receiver, and 1,488,375 S/s. Receiver trials were sequential. A temporary SwiftRTLSDR build varied the tuner and demodulator IF together. Only measurements were saved. The first eight 18-second trials kept R10/R11 at 0x0b/0x8a and used the test client's gain search, reversing the order per station on the second pass.
 
 | MHz | IF | Acquisitions | Time to first HD1 | FM fallbacks after acquisition |
 | --- | --- | --- | --- | --- |
@@ -129,21 +129,21 @@ The Swift build passed the zero-loss check in this short comparison. These trial
 | 90.3 | 1.525 MHz | 2/2 | 3.64 s, 4.39 s | 0 |
 | 90.3 | 2 MHz | 2/2 | 3.90 s, 4.06 s | 0 |
 
-On 96.5 the gain search selected 229 and 280 at 1.525 MHz and 157 both times at 2 MHz. Holding the label at 157 for 13 seconds per IF produced lock on both (4.72 s and 3.52 s respectively). At 1.525 MHz changing the high-pass control to 0x8f also yielded lock with fixed gains on both stations. With the same 0x8f change and the app gain search, separate 16-second trials acquired HD1 in 4.66 s at 96.5 and 4.13 s at KDFC. Neither showed a fallback. These results depend on gain and passband placement. The comparison does not reproduce another driver's complete tuner configuration.
+On 96.5 the gain search selected 229 and 280 at 1.525 MHz and 157 both times at 2 MHz. Holding the label at 157 for 13 seconds per IF produced lock on both (4.72 s and 3.52 s respectively). At 1.525 MHz changing the high-pass control to 0x8f also yielded lock with fixed gains on both stations. With the same 0x8f change and the test client's gain search, separate 16-second trials acquired HD1 in 4.66 s at 96.5 and 4.13 s at KDFC. Neither showed a fallback. These results depend on gain and passband placement. The comparison does not reproduce another driver's complete tuner configuration.
 
 ### Selecting a profile
 
 [Offset sweeps](Tests/Compatibility/nooelec-v5-offsets.csv) used 2.4 MS/s at stepped tuner centers, with positive offset meaning the carrier was above the tuner center. Each point discarded two 32,768-byte blocks and then measured at least 45 ms on 162.4 MHz or 30 ms on 96.5 MHz. A 2,048-point Hann-windowed FFT measured mean power per bin within 8.5 kHz or 95 kHz of the respective carriers. Each sweep is relative to its strongest point. Inputs include interference and noise. These are short over-the-air measurements, not laboratory transfer functions.
 
-The selector keeps register pairs and IF together. With the 2 MHz profile the 96.5 MHz scan signal at +300 kHz was within 1 dB of the peak and the 162.4 MHz signal at +400 kHz was within 1.1 dB. Both offsets cover the app's off-center scan and weather use. The 1.40–1.50 MHz range is a conservative engineering choice around the tested HD rate. At larger positive offsets the same profile dropped sharply on the VHF sweep. The original wider profiles remain in place for DAB, UAT, marine and ADS-B.
+The selector keeps register pairs and IF together. With the 2 MHz profile the 96.5 MHz scan signal at +300 kHz was within 1 dB of the peak and the 162.4 MHz signal at +400 kHz was within 1.1 dB. Both offsets cover off-center FM scan and NOAA weather channel offsets. The 1.40–1.50 MHz range is a conservative engineering choice around the tested HD rate. At larger positive offsets the same profile dropped sharply on the VHF sweep. The original wider profiles remain in place for DAB, UAT, marine and ADS-B.
 
-For 1090 MHz the original 3.57 MHz profile and a candidate 2.25 MHz profile (0x06/0x8f) ran in original, candidate, candidate, original order at 2.4 MS/s. Eight-second windows at gain 496 yielded 1, 0, 0 and 8 CRC-valid DF17 frames. Fifteen-second windows with the app's adaptive gain yielded 3, 0, 0 and 0. The count includes frames accepted after decoder correction. Traffic was too sparse for a sensitivity estimate. At 162 MHz, four five-second AIS windows at 288 kS/s and gain 402 yielded 5, 7, 6 and 3 messages with the existing 2.30 MHz profile outside and the 2 MHz profile inside. This small difference does not justify changing the shared AIS/APRS preset.
+For 1090 MHz the original 3.57 MHz profile and a candidate 2.25 MHz profile (0x06/0x8f) ran in original, candidate, candidate, original order at 2.4 MS/s. Eight-second windows at gain 496 yielded 1, 0, 0 and 8 CRC-valid DF17 frames. Fifteen-second windows with adaptive gain yielded 3, 0, 0 and 0. The count includes frames accepted after decoder correction. Traffic was too sparse for a sensitivity estimate. At 162 MHz, four five-second AIS windows at 288 kS/s and gain 402 yielded 5, 7, 6 and 3 messages with the existing 2.30 MHz profile outside and the 2 MHz profile inside. This small difference does not justify changing the shared AIS/APRS preset.
 
 ### Scan gain and receiver coverage
 
 The FM scanner uses hardware gain control at 1.2 MS/s. HD playback uses its own gain search. Extending the HD profile to scanning put 160,305 and 166,397 of 1,212,416 bytes at the ADC rails on 96.5 MHz (offset +300 kHz). Both original runs had zero rail bytes. A band scan using the same detector flagged 31 candidates with the extended profile and 18 with the original. Only the extended scan found 96.5 in that pass. These are candidates, not verified stations. The shared 1.2 MS/s default retains the original IF to avoid introducing clipping.
 
-Run `.build/release/rtlsdr-probe --survey` on an idle receiver. It opens each target independently with hardware gain control, discards two blocks and measures 524,288 bytes. The reported center frequency is the PLL calculation. RMS is relative to 127.5 per input byte. Rail counts include both 0 and 255. The probe exercises tuning and transport only. Its AGC readings do not describe the application's manually selected playback gain. The [Nooelec data sheet](https://www.nooelec.com/store/downloads/dl/file/id/111/product/249/nesdr_smart_rtl_sdr_v5_datasheet_revision_1.pdf#page=2) specifies 1,750 MHz as the upper quadrature limit.
+Run `.build/release/rtlsdr-probe --survey` on an idle receiver. It opens each target independently with hardware gain control, discards two blocks and measures 524,288 bytes. The reported center frequency is the PLL calculation. RMS is relative to 127.5 per input byte. Rail counts include both 0 and 255. The probe exercises tuning and transport only. Its AGC readings do not describe a client's manually selected playback gain. The [Nooelec data sheet](https://www.nooelec.com/store/downloads/dl/file/id/111/product/249/nesdr_smart_rtl_sdr_v5_datasheet_revision_1.pdf#page=2) specifies 1,750 MHz as the upper quadrature limit.
 
 A five-frequency spot check confirmed that no single scan filter removed the gain issue. For example, 1.525 MHz with 0x0b/0x8f found 96.5 but missed 98.9. At 88.5 every preset tested had over 50,000 rail bytes out of 131,072. A future scan comparison should control gain on each station before comparing candidate counts.
 
