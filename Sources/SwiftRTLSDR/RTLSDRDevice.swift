@@ -24,7 +24,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
     public let info: RTLSDRDeviceInfo
     private struct Configuration {
         var profile: IFProfile = .automatic
-        var demodFIR: DemodFIR = .automatic
+        var demodFIR: DemodFIR = .stock
         var tunerKind: TunerKind = .r820t
         var centerFrequencyHz: UInt64 = 0
         var sampleRateHz: UInt32 = 2_048_000
@@ -409,8 +409,8 @@ public final class RTLSDRDevice: @unchecked Sendable {
     }
 
     /// Configures the RTL2832U 16-tap half-symmetric anti-alias FIR (`page 1, reg 0x1c..0x2f`).
-    /// Defaults to `.automatic`, which engages the narrow FIR for `<= 300 kS/s` and the stock
-    /// DVB-T FIR for higher sample rates.
+    /// Defaults to `.stock` for drop-in `librtlsdr` parity. Pass `.automatic` to engage the
+    /// narrow FIR at `<= 300 kS/s` and restore stock above `300 kS/s`, or `.narrow` / `.custom`.
     public func setDemodFIR(_ fir: DemodFIR) throws {
         if case .custom(let coeffs) = fir {
             _ = try RTL2832Protocol.encodeFIR(coeffs)

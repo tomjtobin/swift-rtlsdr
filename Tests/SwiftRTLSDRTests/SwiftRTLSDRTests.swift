@@ -804,20 +804,27 @@ extension SwiftRTLSDRTests {
         let dev = try device(mock)
         let handle = registerDevice(dev)
         defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
-        XCTAssertEqual(dev.demodFIR, .automatic)
+        XCTAssertEqual(dev.demodFIR, .stock)
 
-        // Switching to 288 kS/s in .automatic mode must program the narrow FIR bytes into 0x1c..0x2f
-        mock.controlOuts.removeAll()
-        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
         func lastFIRBytes() -> [UInt8] {
             (0..<20).compactMap { i in
                 let wVal = (UInt16(0x1c + i) << 8) | 0x20
                 return mock.controlOuts.last { $0.wIndex == 0x11 && $0.wValue == wVal }?.data.first
             }
         }
+
+        // Default .stock holds the stock FIR even at 288 kS/s (no extra FIR writes)
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
+        XCTAssertTrue(lastFIRBytes().isEmpty)
+
+        // Opting into .automatic at 288 kS/s must immediately program the narrow FIR bytes into 0x1c..0x2f
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(setDemodFIRPreset(handle, 0), 0)
+        XCTAssertEqual(dev.demodFIR, .automatic)
         XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.narrowFIRBytes)
 
-        // Switching back above 300 kS/s must restore the stock DVB-T FIR automatically
+        // Switching back above 300 kS/s in .automatic must restore the stock DVB-T FIR automatically
         mock.controlOuts.removeAll()
         XCTAssertEqual(rtlsdr_set_sample_rate(handle, 1_200_000), 0)
         XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.stockFIRBytes)
@@ -827,12 +834,16 @@ extension SwiftRTLSDRTests {
         XCTAssertEqual(rtlsdr_set_sample_rate(handle, 2_400_000), 0)
         XCTAssertTrue(lastFIRBytes().isEmpty)
 
-        // Explicit .stock preset holds stock FIR even at 288 kS/s
-        XCTAssertEqual(setDemodFIRPreset(handle, 1), 0)
-        XCTAssertEqual(dev.demodFIR, .stock)
+        // Returning to 288 kS/s in .automatic re-engages the narrow FIR
         mock.controlOuts.removeAll()
         XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
-        XCTAssertTrue(lastFIRBytes().isEmpty)
+        XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.narrowFIRBytes)
+
+        // Explicit .stock preset restores stock FIR even while at 288 kS/s
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(setDemodFIRPreset(handle, 1), 0)
+        XCTAssertEqual(dev.demodFIR, .stock)
+        XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.stockFIRBytes)
 
         // Explicit .narrow and .custom taps write expected packed bytes and reject out-of-range taps
         mock.controlOuts.removeAll()

@@ -85,7 +85,8 @@ if (rtlsdr_get_tuner_type(dev) == RTLSDR_TUNER_R820T) {
 ```
 
 **Threshold tuning notes:**
-* `lnaThreshold: 0x31, mixerThreshold: 0x53, vga: 8` is a good general-purpose urban preset: it avoids clipping across strong VHF/UHF bands without starving moderate signals.
+* `lnaThreshold: 0x31, mixerThreshold: 0x53, vga: 8` is a good urban voice/weather preset: it eliminates rail clipping across strong VHF/UHF bands (try `vga: 9` if you have zero rails and want ~1 dB more weak-signal margin).
+* On exposed antennas with strong local FM, `lnaThreshold: 0x31` can pull LNA gain down hard enough on weak 2m VHF bands (e.g., 144 MHz packet) to leave ADC RMS below 1 count. For weak narrowband VHF packet receivers, prefer fixed high-LNA staging (`setStageGains`) or a higher threshold (`0x53`) paired with post-filter VGA adaptation.
 * For wideband OFDM with digital AGC enabled (such as DAB), `vga: 9` preserves a little extra ADC swing on weak ensembles.
 * Avoid overly aggressive thresholds like `lnaThreshold: 0x10` as a default — on quiet bands they back the LNA down far enough to raise the quantization floor.
 * You can also run **split hybrid mode** — e.g. `lna: nil, mixer: 8, vga: 8` — to let the hardware wideband detector guard the LNA while keeping Mixer and VGA fixed and predictable.
@@ -112,7 +113,9 @@ let vgaCompensation = min(15, 8 + Int(14 > safeLNA ? (14 - safeLNA) / 2 : 0))
 try device.setStageGains(lna: safeLNA, mixer: 8, vga: UInt8(vgaCompensation))
 ```
 
-**Important timing detail:** On R820T2/R860 silicon, the hardware LNA AGC loop takes **~250–350 ms** to slew across codes after a frequency or threshold change. Do not sample `readLiveLNAGain()` after only 10–20 ms and assume it has settled.
+**Important caveats:**
+* **Settling time:** On R820T2/R860 silicon, the hardware LNA AGC loop takes **~250–350 ms** to slew across codes after a frequency or threshold change. Do not sample `readLiveLNAGain()` after only 10–20 ms and assume it has settled.
+* **Pair with `SignalMeasurement`:** `R3` reflects only the pre-IF wideband LNA detector. Strong *in-band* carriers can clip the 8-bit ADC (`> 4%` rail bytes) while `R3` still reads `10–11` at `R13 = 0x53`. Always combine `readLiveLNAGain()` with `SignalMeasurement` (`clippingFraction`/`span`) and decoder health rather than treating `R3 >= 10` as proof of no overload.
 
 ---
 
@@ -178,7 +181,7 @@ Always score each candidate over a fixed evaluation window and **revert to the b
 
 For bursty narrowband protocols (AIS, APRS, FSK telemetry at `225–300 kS/s`), two things matter: preventing strong adjacent signals from aliasing into the narrow sample rate, and avoiding AGC pumping on packet arrivals.
 
-1. **In-chip anti-alias FIR (`DemodFIR.automatic`, enabled by default):** Below `300 kS/s`, the RTL2832U engages its 4:1 prescaler so the 32-tap symmetric hardware FIR runs at `7.2 MHz`. The stock DVB-T FIR stays wide open past `±350 kHz` (allowing strong adjacent carriers at `±180–350 kHz` to alias straight onto `±25–72 kHz`). `DemodFIR.automatic` automatically loads a narrow Kaiser low-pass FIR (`K(0.015, 2.5)`) at `<= 300 kS/s` (+16 to +28 dB better alias rejection while remaining within `±0.6 dB` across `0–72 kHz`) and restores the stock DVB-T FIR above `300 kS/s`. Override with `setDemodFIR(.stock)` / `setDemodFIR(.custom(...))` (or `swift_rtlsdr_set_demod_fir*` in C) only if you need exact legacy `librtlsdr` behavior or a custom shape.
+1. **In-chip anti-alias FIR (`setDemodFIR`, opt-in):** Below `300 kS/s`, the RTL2832U engages its 4:1 prescaler so the 32-tap symmetric hardware FIR runs at `7.2 MHz`. The default `.stock` DVB-T FIR stays wide open past `±350 kHz`, which can let strong adjacent carriers at `±180–350 kHz` alias into `±25–72 kHz`. Calling `setDemodFIR(.automatic)` (or `swift_rtlsdr_set_demod_fir_preset(dev, 0)`) loads a narrow Kaiser low-pass FIR (`K(0.015, 2.5)`) at `<= 300 kS/s` (+16 to +28 dB better out-of-band alias rejection, ~1 dB rolloff at `±72 kHz`) and restores `.stock` above `300 kS/s`. Validate `.automatic` / `.narrow` on your target signal offset before enabling it unconditionally.
 2. Select a narrow IF profile (`.narrow` 2.3 MHz or `.medium` 2.0 MHz) and keep PLL dithering enabled (`setDithering(true)`, on by default) to suppress fractional-N spurs.
 3. Either fix LNA and Mixer at a measured operating point (e.g., `setStageGains(lna: 14, mixer: 8, vga: 9)`) or put LNA on conservative hardware AGC with fixed Mixer (`setHybridGain(lna: nil, mixer: 8, vga: 9, lnaThreshold: 0x31)`).
 4. Adapt **only `VGA`** slowly (every ~5 seconds):

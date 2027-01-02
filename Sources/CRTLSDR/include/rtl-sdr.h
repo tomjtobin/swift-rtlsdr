@@ -24,7 +24,7 @@ int swift_rtlsdr_set_hybrid_gain(rtlsdr_dev_t *dev, int lna, int mixer, int vga,
 // Reads the tuner's live hardware LNA gain code (R3[3:0], 0..15), or -1 on error.
 int swift_rtlsdr_read_lna_gain(rtlsdr_dev_t *dev);
 // RTL2832U demodulator FIR presets: 0 = automatic (narrow <= 300 kS/s, stock above),
-// 1 = stock DVB-T, 2 = narrow Kaiser anti-alias.
+// 1 = stock DVB-T (default), 2 = narrow Kaiser anti-alias.
 int swift_rtlsdr_set_demod_fir_preset(rtlsdr_dev_t *dev, int preset);
 // Explicit 16 half-symmetric taps (c[0..7] in -128..127, c[8..15] in -2048..2047).
 int swift_rtlsdr_set_demod_fir(rtlsdr_dev_t *dev, const int16_t *coeffs, int count);
