@@ -18,11 +18,13 @@ public final class RTLSDRDevice: @unchecked Sendable {
     private var requestedRate: UInt32 = 2_048_000
     private var rtlBase: UInt64 = 28_800_000
     private var tunerBase: UInt64 = 28_800_000
+    private var appliedFIRBytes: [UInt8] = RTL2832Protocol.stockFIRBytes
     private var rtlClock: UInt64 { RTL2832Protocol.correctedCrystalHz(ppm: config.ppmCorrection, base: rtlBase) }
 
     public let info: RTLSDRDeviceInfo
     private struct Configuration {
         var profile: IFProfile = .automatic
+        var demodFIR: DemodFIR = .stock
         var tunerKind: TunerKind = .r820t
         var centerFrequencyHz: UInt64 = 0
         var sampleRateHz: UInt32 = 2_048_000
@@ -55,6 +57,7 @@ public final class RTLSDRDevice: @unchecked Sendable {
     public var ditheringEnabled: Bool { lock.withLock { config.ditheringEnabled } }
     public var digitalAGCEnabled: Bool { lock.withLock { config.digitalAGCEnabled } }
     public var directSampling: DirectSamplingMode { lock.withLock { config.directSampling } }
+    public var demodFIR: DemodFIR { lock.withLock { config.demodFIR } }
     public var biasTeeEnabled: Bool { lock.withLock { config.biasTeeEnabled } }
     public var testModeEnabled: Bool { lock.withLock { config.testModeEnabled } }
 
@@ -159,12 +162,33 @@ public final class RTLSDRDevice: @unchecked Sendable {
         }
         try com.demodWrite(page: 1, reg: 0x9f, value: UInt16((ratio >> 16) & 0xffff), width: 2)
         try com.demodWrite(page: 1, reg: 0xa1, value: UInt16(ratio & 0xffff), width: 2)
+        try applyDemodFIRLocked(mode: config.demodFIR, sampleRateHz: actual)
         try com.softResetDemod()
         if config.tunerBandwidthHz == 0 && config.directSampling == .off {
             try applyTunerBandwidthLocked(actual)
         }
         requestedRate = hz
         config.sampleRateHz = actual
+    }
+
+    private func firBytes(for mode: DemodFIR, sampleRateHz: UInt32) throws -> [UInt8] {
+        switch mode {
+        case .automatic:
+            return sampleRateHz <= 300_000 ? RTL2832Protocol.narrowFIRBytes : RTL2832Protocol.stockFIRBytes
+        case .stock:
+            return RTL2832Protocol.stockFIRBytes
+        case .narrow:
+            return RTL2832Protocol.narrowFIRBytes
+        case .custom(let coeffs):
+            return try RTL2832Protocol.encodeFIR(coeffs)
+        }
+    }
+
+    private func applyDemodFIRLocked(mode: DemodFIR, sampleRateHz: UInt32, force: Bool = false) throws {
+        let bytes = try firBytes(for: mode, sampleRateHz: sampleRateHz)
+        guard force || bytes != appliedFIRBytes else { return }
+        try com.writeFIR(bytes)
+        appliedFIRBytes = bytes
     }
 
     private func validateBandwidthLocked(_ hz: UInt32) throws {
@@ -285,15 +309,25 @@ public final class RTLSDRDevice: @unchecked Sendable {
                 let (lna, mixer) = R82xxTuner.gainSteps(tenthsDB: target)
                 return (lna, mixer, 8)
             case .stages(let lna, let mixer, let vga): return (lna, mixer, vga)
+            case .hybrid(let lna, let mixer, let vga, _, _):
+                guard let lna, let mixer else { return nil }
+                return (lna, mixer, vga)
             }
         }
     }
 
     public func setGainMode(_ mode: GainMode) throws {
-        if case .stages(let lna, let mixer, let vga) = mode {
+        switch mode {
+        case .stages(let lna, let mixer, let vga):
             guard lna <= 15 && mixer <= 15 && vga <= 15 else {
                 throw RTLSDRError.invalidConfiguration("stage gain codes must be in 0...15 (got lna=\(lna), mixer=\(mixer), vga=\(vga))")
             }
+        case .hybrid(let lna, let mixer, let vga, _, _):
+            guard (lna == nil || lna! <= 15) && (mixer == nil || mixer! <= 15) && vga <= 15 else {
+                throw RTLSDRError.invalidConfiguration("hybrid gain codes must be nil or in 0...15 (got lna=\(String(describing: lna)), mixer=\(String(describing: mixer)), vga=\(vga))")
+            }
+        case .automatic, .manual:
+            break
         }
         try configure {
             if config.directSampling == .off {
@@ -311,6 +345,37 @@ public final class RTLSDRDevice: @unchecked Sendable {
         try setGainMode(.stages(lna: lna, mixer: mixer, vga: vga))
     }
 
+    /// Sets hybrid per-stage AGC/manual control (`nil` = hardware AGC, `0...15` = manual code)
+    /// with R82xx takeover thresholds (`R13` LNA, `R14` Mixer).
+    public func setHybridGain(
+        lna: UInt8? = nil,
+        mixer: UInt8? = nil,
+        vga: UInt8 = 8,
+        lnaThreshold: UInt8 = 0x53,
+        mixerThreshold: UInt8 = 0x75
+    ) throws {
+        try setGainMode(.hybrid(
+            lna: lna,
+            mixer: mixer,
+            vga: vga,
+            lnaThreshold: lnaThreshold,
+            mixerThreshold: mixerThreshold
+        ))
+    }
+
+    /// Reads the tuner's live hardware LNA gain code (`R3[3:0]`, `0...15`) over I2C.
+    /// Useful for observing wideband pre-IF RF overload while LNA AGC is enabled.
+    public func readLiveLNAGain() throws -> UInt8 {
+        try withOpenLock {
+            guard config.directSampling == .off else {
+                throw RTLSDRError.invalidConfiguration("direct sampling bypasses tuner")
+            }
+            return try com.withI2CGate {
+                try tuner.readLiveLNAGain(using: com)
+            }
+        }
+    }
+
     /// Requested manual target, estimated per-stage gain, or zero in automatic mode (tenths of dB).
     public var currentGainTenthsDB: Int {
         switch gainMode {
@@ -319,6 +384,9 @@ public final class RTLSDRDevice: @unchecked Sendable {
         case .manual(let tenthsDB):
             return tenthsDB
         case .stages(let lna, let mixer, let vga):
+            return R82xxTuner.approximateTenthsDB(lna: lna, mixer: mixer, vga: vga)
+        case .hybrid(let lna, let mixer, let vga, _, _):
+            guard let lna, let mixer else { return 0 }
             return R82xxTuner.approximateTenthsDB(lna: lna, mixer: mixer, vga: vga)
         }
     }
@@ -337,6 +405,24 @@ public final class RTLSDRDevice: @unchecked Sendable {
         try configure {
             try com.demodWrite(page: 0, reg: 0x19, value: config.testModeEnabled ? 3 : (enabled ? 0x25 : 0x05), width: 1)
             config.digitalAGCEnabled = enabled
+        }
+    }
+
+    /// Configures the RTL2832U 16-tap half-symmetric anti-alias FIR (`page 1, reg 0x1c..0x2f`).
+    /// Defaults to `.stock` for drop-in `librtlsdr` parity. Pass `.automatic` to engage the
+    /// narrow FIR at `<= 300 kS/s` and restore stock above `300 kS/s`, or `.narrow` / `.custom`.
+    public func setDemodFIR(_ fir: DemodFIR) throws {
+        if case .custom(let coeffs) = fir {
+            _ = try RTL2832Protocol.encodeFIR(coeffs)
+        }
+        try configure {
+            let bytes = try firBytes(for: fir, sampleRateHz: config.sampleRateHz)
+            if bytes != appliedFIRBytes {
+                try com.writeFIR(bytes)
+                try com.softResetDemod()
+                appliedFIRBytes = bytes
+            }
+            config.demodFIR = fir
         }
     }
 
@@ -483,6 +569,8 @@ public final class RTLSDRDevice: @unchecked Sendable {
         try restorePathLocked()
         try applyPPMLocked(config.ppmCorrection)
         try applySampleRateLocked(requestedRate)
+        try applyDemodFIRLocked(mode: config.demodFIR, sampleRateHz: config.sampleRateHz, force: true)
+        try com.softResetDemod()
         try retuneLocked()
         needsRecovery = false
     }

@@ -9,7 +9,7 @@ nm -gUj "$dir/libSwiftRTLSDRCompat.dylib" | grep -E '^_(swift_)?rtlsdr_' | grep 
 grep -Eo '(swift_)?rtlsdr_[a-z0-9_]+\(' "$header/rtl-sdr.h" | sed 's/^/_/;s/($//' | sort > "$tmp/header"
 diff -u "$tmp/header" "$tmp/exported"
 test "$(grep -c '^_rtlsdr_' "$tmp/exported")" -eq 39
-test "$(grep -c '^_swift_rtlsdr_' "$tmp/exported")" -eq 4
+test "$(grep -c '^_swift_rtlsdr_' "$tmp/exported")" -eq 8
 for lang in c c++; do
     xcrun clang -x "$lang" -Wall -Wextra -Werror -I"$header" Tests/Compatibility/client.c \
         -L"$dir" -lSwiftRTLSDRCompat -Wl,-rpath,"$dir" -o "$tmp/client"
