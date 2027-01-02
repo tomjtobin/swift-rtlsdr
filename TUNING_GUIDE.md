@@ -85,7 +85,7 @@ if (rtlsdr_get_tuner_type(dev) == RTLSDR_TUNER_R820T) {
 ```
 
 **Threshold tuning notes:**
-* `lnaThreshold: 0x31, mixerThreshold: 0x53, vga: 8` is a good urban voice/weather preset: it eliminates rail clipping across strong VHF/UHF bands (try `vga: 9` if you have zero rails and want ~1 dB more weak-signal margin).
+* Start urban voice and weather receivers at `lnaThreshold: 0x31, mixerThreshold: 0x53, vga: 8`. Increase VGA only when a channel measurement shows a benefit. A higher ADC RMS alone does not establish a better signal.
 * On exposed antennas with strong local FM, `lnaThreshold: 0x31` can pull LNA gain down hard enough on weak 2m VHF bands (e.g., 144 MHz packet) to leave ADC RMS below 1 count. For weak narrowband VHF packet receivers, prefer fixed high-LNA staging (`setStageGains`) or a higher threshold (`0x53`) paired with post-filter VGA adaptation.
 * For wideband OFDM with digital AGC enabled (such as DAB), `vga: 9` preserves a little extra ADC swing on weak ensembles.
 * Avoid overly aggressive thresholds like `lnaThreshold: 0x10` as a default — on quiet bands they back the LNA down far enough to raise the quantization floor.
@@ -93,6 +93,36 @@ if (rtlsdr_get_tuner_type(dev) == RTLSDR_TUNER_R820T) {
 * Returning to `setGainMode(.automatic)` automatically restores hardware defaults (`R13 = 0x53`, `R14 = 0x75`).
 
 ---
+
+#### Exposed antenna spot check (2027-01-01)
+
+One Nooelec NESDR SMArt v5 running driver `78d0b2e` received NOAA
+162.400 MHz in three sequential 10-second windows. Median channel SNR was
+37 dB in all three. Hybrid VGA 8 and 9 produced RMS 6.22 and 8.67 counts
+with zero rail bytes. Stock automatic gain produced RMS 28.09 and 68
+rail bytes. Marine VHF and both GMRS clusters also had zero rail bytes
+at both hybrid settings. Keep VGA 8 for headroom on this setup.
+
+A separate sweep used automatic LNA and mixer, R13 and R14 both `0x53`,
+VGA 8 and digital AGC off. After at least 350 ms of settling, each
+frequency was sampled for two seconds.
+
+| MHz | R3 range | Max span | RMS | Rail bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 88.5 | 9–11 | 255 | 96.84 | 1,702,913 |
+| 90.3 | 7–11 | 132 | 16.26 | 0 |
+| 96.5 | 7–11 | 254 | 37.48 | 6 |
+| 144.390 | 9–11 | 7 | 0.91 | 0 |
+| 156.875 | 6–11 | 91 | 3.90 | 0 |
+| 162.000 | 10–11 | 15 | 0.79 | 0 |
+| 162.400 | 7–11 | 66 | 8.36 | 0 |
+| 462.6375 | 7–10 | 29 | 2.47 | 0 |
+| 1090 | 7–10 | 115 | 2.25 | 0 |
+
+Eight of nine frequencies dipped below R3 code 10. Only two showed rail
+hits, including 29.4% of bytes at 88.5 MHz. Use low R3 as a prompt to
+check signal measurements and decoder performance. This sweep alone
+cannot establish compression or a loss of decoded frames.
 
 ### Pattern B — Wideband Overload Visibility (`readLiveLNAGain`)
 
