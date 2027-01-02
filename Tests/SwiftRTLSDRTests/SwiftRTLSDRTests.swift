@@ -20,6 +20,7 @@ private final class MockUSBTransport: USBTransport {
     var sysRegisters: [UInt16: UInt8] = [:]
     var tunerAddress: UInt8 = 0x34
     var pllLocked = true
+    var lnaGainReadback: UInt8 = 11
     var failedReg: UInt16?
     var closed = false
     var syncPayload: [UInt8] = Array(repeating: 0x80, count: 1024)
@@ -77,6 +78,11 @@ private final class MockUSBTransport: USBTransport {
             if length == 3 {
                 let lockByte: UInt8 = pllLocked ? R82xxTuner.reverseBits(0x40) : 0x00
                 return [0x00, 0x00, lockByte]
+            }
+            if length == 4 {
+                let lockByte: UInt8 = pllLocked ? R82xxTuner.reverseBits(0x40) : 0x00
+                let lnaByte = R82xxTuner.reverseBits(0xf0 | (lnaGainReadback & 0x0f))
+                return [0x69, 0x00, lockByte, lnaByte]
             }
             if length == 5 {
                 // Fine power = 2, cal code = 7 (bit-reversed as R82xx reads MSB-first)
@@ -731,5 +737,121 @@ extension SwiftRTLSDRTests {
         checkIF(2_000_000)
         XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
         checkIF(2_300_000)
+    }
+
+    func testHybridAGCAndLiveLNAReadback() throws {
+        let mock = MockUSBTransport()
+        mock.lnaGainReadback = 9
+        let dev = try device(mock)
+        let handle = registerDevice(dev)
+        defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
+
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(setHybridGain(handle, -1, 8, 8, 0x31, 0x53), 0)
+        XCTAssertEqual(dev.gainMode, .hybrid(lna: nil, mixer: 8, vga: 8, lnaThreshold: 0x31, mixerThreshold: 0x53))
+        XCTAssertNil(dev.stageGains)
+        XCTAssertEqual(rtlsdr_get_tuner_gain(handle), 0)
+        let regs = mock.controlOuts.filter { $0.wValue == 0x34 && $0.data.count == 2 }
+        XCTAssertEqual(regs.last { $0.data[0] == 0x0d }?.data[1], 0x31)
+        XCTAssertEqual(regs.last { $0.data[0] == 0x0e }?.data[1], 0x53)
+        XCTAssertEqual(regs.last { $0.data[0] == 0x05 }.map { $0.data[1] & 0x10 }, 0x00)
+        XCTAssertEqual(regs.last { $0.data[0] == 0x07 }.map { $0.data[1] & 0x1f }, 0x08)
+        XCTAssertEqual(regs.last { $0.data[0] == 0x0c }.map { $0.data[1] & 0x9f }, 0x08)
+
+        // Live LNA readback decodes R3[3:0] after bit reversal
+        XCTAssertEqual(try dev.readLiveLNAGain(), 9)
+        XCTAssertEqual(readLNAGain(handle), 9)
+        mock.lnaGainReadback = 14
+        XCTAssertEqual(readLNAGain(handle), 14)
+
+        // Direct sampling rejects live LNA readback and restores hybrid settings on return
+        try dev.setDirectSampling(.iBranch)
+        XCTAssertEqual(readLNAGain(handle), -1)
+        mock.controlOuts.removeAll()
+        try dev.setDirectSampling(.off)
+        let restored = mock.controlOuts.filter { $0.wValue == 0x34 && $0.data.count == 2 }
+        XCTAssertEqual(restored.last { $0.data[0] == 0x0d }?.data[1], 0x31)
+        XCTAssertEqual(restored.last { $0.data[0] == 0x0e }?.data[1], 0x53)
+        XCTAssertEqual(readLNAGain(handle), 14)
+
+        // Returning to .automatic restores default hardware AGC thresholds (R13=0x53, R14=0x75)
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_tuner_gain_mode(handle, 0), 0)
+        let autoRegs = mock.controlOuts.filter { $0.wValue == 0x34 && $0.data.count == 2 }
+        XCTAssertEqual(autoRegs.last { $0.data[0] == 0x0d }?.data[1], 0x53)
+        XCTAssertEqual(autoRegs.last { $0.data[0] == 0x0e }?.data[1], 0x75)
+
+        // Negative thresholds keep hardware defaults; invalid arguments fail cleanly
+        XCTAssertEqual(setHybridGain(handle, 10, 6, 9, -1, -1), 0)
+        var l: Int32 = 0, m: Int32 = 0, v: Int32 = 0
+        XCTAssertEqual(getStages(handle, &l, &m, &v), 0)
+        XCTAssertEqual([l, m, v], [10, 6, 9])
+        XCTAssertEqual(setHybridGain(handle, 16, 8, 8, -1, -1), -1)
+        XCTAssertEqual(setHybridGain(handle, -1, 8, 16, -1, -1), -1)
+        XCTAssertEqual(setHybridGain(handle, -1, 8, 8, 256, -1), -1)
+        XCTAssertEqual(setHybridGain(nil, -1, 8, 8, -1, -1), -1)
+        XCTAssertEqual(readLNAGain(nil), -1)
+    }
+
+    func testAutomaticAndCustomDemodFIR() throws {
+        // Stock encoding must match RTL2832Protocol.demodInitSequence bytes 0x1c..0x2f verbatim
+        let initFIR = RTL2832Protocol.demodInitSequence
+            .filter { $0.0 == 1 && (0x1c...0x2f).contains($0.1) }
+            .map { UInt8($0.2) }
+        XCTAssertEqual(RTL2832Protocol.stockFIRBytes, initFIR)
+
+        let mock = MockUSBTransport()
+        let dev = try device(mock)
+        let handle = registerDevice(dev)
+        defer { XCTAssertEqual(rtlsdr_close(handle), 0) }
+        XCTAssertEqual(dev.demodFIR, .automatic)
+
+        // Switching to 288 kS/s in .automatic mode must program the narrow FIR bytes into 0x1c..0x2f
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
+        func lastFIRBytes() -> [UInt8] {
+            (0..<20).compactMap { i in
+                let wVal = (UInt16(0x1c + i) << 8) | 0x20
+                return mock.controlOuts.last { $0.wIndex == 0x11 && $0.wValue == wVal }?.data.first
+            }
+        }
+        XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.narrowFIRBytes)
+
+        // Switching back above 300 kS/s must restore the stock DVB-T FIR automatically
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 1_200_000), 0)
+        XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.stockFIRBytes)
+
+        // Staying above 300 kS/s should not rewrite identical FIR bytes
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 2_400_000), 0)
+        XCTAssertTrue(lastFIRBytes().isEmpty)
+
+        // Explicit .stock preset holds stock FIR even at 288 kS/s
+        XCTAssertEqual(setDemodFIRPreset(handle, 1), 0)
+        XCTAssertEqual(dev.demodFIR, .stock)
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(rtlsdr_set_sample_rate(handle, 288_000), 0)
+        XCTAssertTrue(lastFIRBytes().isEmpty)
+
+        // Explicit .narrow and .custom taps write expected packed bytes and reject out-of-range taps
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(setDemodFIRPreset(handle, 2), 0)
+        XCTAssertEqual(dev.demodFIR, .narrow)
+        XCTAssertEqual(lastFIRBytes(), RTL2832Protocol.narrowFIRBytes)
+
+        let custom: [Int16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2047]
+        mock.controlOuts.removeAll()
+        XCTAssertEqual(custom.withUnsafeBufferPointer { setDemodFIR(handle, $0.baseAddress, 16) }, 0)
+        XCTAssertEqual(dev.demodFIR, .custom(custom))
+        XCTAssertEqual(lastFIRBytes(), try RTL2832Protocol.encodeFIR(custom))
+
+        let bad8: [Int16] = [128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100]
+        XCTAssertEqual(bad8.withUnsafeBufferPointer { setDemodFIR(handle, $0.baseAddress, 16) }, -1)
+        let bad12: [Int16] = [0, 0, 0, 0, 0, 0, 0, 0, 2048, 0, 0, 0, 0, 0, 0, 100]
+        XCTAssertEqual(bad12.withUnsafeBufferPointer { setDemodFIR(handle, $0.baseAddress, 16) }, -1)
+        XCTAssertEqual(setDemodFIRPreset(handle, 9), -1)
+        XCTAssertEqual(setDemodFIRPreset(nil, 0), -1)
+        XCTAssertEqual(setDemodFIR(handle, nil, 16), -1)
     }
 }

@@ -10,11 +10,24 @@ extern "C" {
 typedef struct rtlsdr_dev rtlsdr_dev_t;
 
 #define SWIFT_RTLSDR_PROFILES 1
+#define SWIFT_RTLSDR_HYBRID_AGC 1
+#define SWIFT_RTLSDR_DEMOD_FIR 1
 // R820T matched IF profiles in Hz: 1525000, 2000000, 2300000, 3570000.
 // Zero resumes automatic selection. set_tuner_bandwidth supersedes a profile.
 int swift_rtlsdr_set_if_profile(rtlsdr_dev_t *dev, uint32_t hz);
 uint32_t swift_rtlsdr_get_if(rtlsdr_dev_t *dev);
 int swift_rtlsdr_get_stages(rtlsdr_dev_t *dev, int *lna, int *mixer, int *vga);
+// Hybrid per-stage gain: negative lna or mixer enables hardware AGC on that stage (0..15 = manual).
+// vga must be 0..15. Negative threshold keeps hardware default (R13=0x53 LNA, R14=0x75 Mixer).
+int swift_rtlsdr_set_hybrid_gain(rtlsdr_dev_t *dev, int lna, int mixer, int vga,
+                                 int lna_vth, int mix_vth);
+// Reads the tuner's live hardware LNA gain code (R3[3:0], 0..15), or -1 on error.
+int swift_rtlsdr_read_lna_gain(rtlsdr_dev_t *dev);
+// RTL2832U demodulator FIR presets: 0 = automatic (narrow <= 300 kS/s, stock above),
+// 1 = stock DVB-T, 2 = narrow Kaiser anti-alias.
+int swift_rtlsdr_set_demod_fir_preset(rtlsdr_dev_t *dev, int preset);
+// Explicit 16 half-symmetric taps (c[0..7] in -128..127, c[8..15] in -2048..2047).
+int swift_rtlsdr_set_demod_fir(rtlsdr_dev_t *dev, const int16_t *coeffs, int count);
 // Returns span or -1 for invalid IQ. RMS and rail byte count are optional.
 int swift_rtlsdr_measure(const uint8_t *iq, uint32_t bytes, double *rms, uint32_t *rails);
 

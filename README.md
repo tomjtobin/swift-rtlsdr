@@ -11,7 +11,7 @@ If your receiver code already calls `rtlsdr_*` functions, the optional [C interf
 - **Tuners:**
   - Rafael Micro **R820T / R820T2 / R860** (Nooelec NESDR SMArt v4/v5, RTL-SDR Blog v3, generic dongles)
   - Rafael Micro **R828D** (including RTL-SDR Blog V4 HF upconverter & notch filter switching)
-- **Features:** Frequency tuning, sample rate control (`225,001–300,000 S/s` and `900,001–3,200,000 S/s`), dynamic IF bandwidth (`setTunerBandwidth`), automatic and LNA-first manual gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
+- **Features:** Frequency tuning, sample rate control (`225,001–300,000 S/s` and `900,001–3,200,000 S/s`), dynamic IF bandwidth (`setTunerBandwidth`), matched R820T IF profiles (`setIFProfile`), automatic narrowband RTL2832U anti-alias FIR (`setDemodFIR`), automatic and LNA-first manual gain, per-stage LNA/Mixer/VGA gain (`setStageGains`), hybrid per-stage AGC with configurable `R13`/`R14` takeover thresholds (`setHybridGain`), live hardware LNA gain readback (`readLiveLNAGain`), IQ headroom measurement (`SignalMeasurement`), PLL fractional-N dithering (`setDithering`), digital AGC, PPM correction, direct sampling (I/Q branch), bias-tee GPIO, sync bulk reads, and queued async bulk streaming with thread-safe cancellation.
 
 ### IF and tuner bandwidth
 
@@ -94,16 +94,16 @@ Run this blocking read on a worker thread. The buffer is valid only during each 
 
 ## Gain controls
 
-- **Swift** supports `.automatic`, `.manual(tenthsDB:)` and explicit stage codes via `setStageGains(lna:mixer:vga:)`. The `supportedGainsTenthsDB` property lists estimates from the native LNA-first model. A target of 496 now rounds to the nearest modeled setting. To preserve the former maximum setting, use the stage codes in the example above.
-- **C** retains the conventional 29 targets through `rtlsdr_get_tuner_gains`. A manual request of 496 still selects maximum LNA and mixer with VGA at code 8.
+- **Swift** supports `.automatic`, `.manual(tenthsDB:)`, explicit stage codes via `setStageGains(lna:mixer:vga:)`, and hybrid per-stage AGC with custom `R13`/`R14` thresholds via `setHybridGain(lna:mixer:vga:lnaThreshold:mixerThreshold:)`. Use `readLiveLNAGain()` to observe the tuner's live hardware LNA AGC code (`R3[3:0]`, `0...15`). The `supportedGainsTenthsDB` property lists estimates from the native LNA-first model. A target of 496 now rounds to the nearest modeled setting. To preserve the former maximum setting, use the stage codes in the example above.
+- **C** retains the conventional 29 targets through `rtlsdr_get_tuner_gains`, plus `swift_rtlsdr_set_hybrid_gain` and `swift_rtlsdr_read_lna_gain` (`SWIFT_RTLSDR_HYBRID_AGC`). A manual request of 496 still selects maximum LNA and mixer with VGA at code 8.
 
-See [hardware references and gain provenance](PROVENANCE.md) for the model, measurement limits and compatibility decisions.
+See the [Receiver Tuning & Adaptive Gain Guide](TUNING_GUIDE.md) for practical tuning loops across wideband voice, OFDM, hybrid digital FM, narrowband packet, and pulsed receivers, and [PROVENANCE.md](PROVENANCE.md) for the gain model, measurement limits, and compatibility decisions.
 
 ## Optional C interface (`CRTLSDR`)
 
 Add `.product(name: "CRTLSDR", package: "swift-rtlsdr")` to your target, include `<rtl-sdr.h>` in your C or C++ source, and rebuild against the package.
 
-The interface exports all 37 librtlsdr 2.0.3 entry points and two extensions. Hardware-specific limitations are listed in the [release notes](RELEASE.md). The SwiftRTLSDRCompat product builds a separate dynamic library. Check the [public header](Sources/CRTLSDR/include/rtl-sdr.h) for the available functions. The package does not replace `librtlsdr.dylib` in prebuilt applications.
+The interface exports all 37 librtlsdr 2.0.3 entry points, stage-gain and dithering extensions, and the `swift_rtlsdr_*` profile, measurement, hybrid AGC, live LNA readback, and demodulator FIR extensions (`SWIFT_RTLSDR_DEMOD_FIR`). Hardware-specific limitations are listed in the [release notes](RELEASE.md). The SwiftRTLSDRCompat product builds a separate dynamic library. Check the [public header](Sources/CRTLSDR/include/rtl-sdr.h) for the available functions. The package does not replace `librtlsdr.dylib` in prebuilt applications.
 
 ## Building & Testing
 

@@ -545,6 +545,75 @@ public func getStages(_ ptr: UnsafeMutableRawPointer?, _ l: UnsafeMutablePointer
     return 0
 }
 
+@_cdecl("swift_rtlsdr_set_hybrid_gain")
+public func setHybridGain(
+    _ ptr: UnsafeMutableRawPointer?,
+    _ lna: Int32,
+    _ mixer: Int32,
+    _ vga: Int32,
+    _ lnaVth: Int32,
+    _ mixVth: Int32
+) -> Int32 {
+    guard let box = unwrap(ptr),
+          lna <= 15, mixer <= 15, (0...15).contains(vga),
+          lnaVth <= 255, mixVth <= 255 else { return -1 }
+    box.gainLock.lock()
+    defer { box.gainLock.unlock() }
+    do {
+        try box.device.setHybridGain(
+            lna: lna < 0 ? nil : UInt8(lna),
+            mixer: mixer < 0 ? nil : UInt8(mixer),
+            vga: UInt8(vga),
+            lnaThreshold: lnaVth < 0 ? 0x53 : UInt8(lnaVth),
+            mixerThreshold: mixVth < 0 ? 0x75 : UInt8(mixVth)
+        )
+        box.manualGainMode = lna >= 0 && mixer >= 0
+        return 0
+    } catch {
+        return -1
+    }
+}
+
+@_cdecl("swift_rtlsdr_read_lna_gain")
+public func readLNAGain(_ ptr: UnsafeMutableRawPointer?) -> Int32 {
+    guard let device = unwrap(ptr)?.device else { return -1 }
+    do {
+        return Int32(try device.readLiveLNAGain())
+    } catch {
+        return -1
+    }
+}
+
+@_cdecl("swift_rtlsdr_set_demod_fir_preset")
+public func setDemodFIRPreset(_ ptr: UnsafeMutableRawPointer?, _ preset: Int32) -> Int32 {
+    guard let device = unwrap(ptr)?.device else { return -1 }
+    let mode: DemodFIR
+    switch preset {
+    case 0: mode = .automatic
+    case 1: mode = .stock
+    case 2: mode = .narrow
+    default: return -1
+    }
+    do {
+        try device.setDemodFIR(mode)
+        return 0
+    } catch {
+        return -1
+    }
+}
+
+@_cdecl("swift_rtlsdr_set_demod_fir")
+public func setDemodFIR(_ ptr: UnsafeMutableRawPointer?, _ coeffs: UnsafePointer<Int16>?, _ count: Int32) -> Int32 {
+    guard let device = unwrap(ptr)?.device, let coeffs, count == 16 else { return -1 }
+    let taps = Array(UnsafeBufferPointer(start: coeffs, count: 16))
+    do {
+        try device.setDemodFIR(.custom(taps))
+        return 0
+    } catch {
+        return -1
+    }
+}
+
 @_cdecl("swift_rtlsdr_measure")
 public func measureIQ(_ data: UnsafePointer<UInt8>?, _ count: UInt32,
                       _ rms: UnsafeMutablePointer<Double>?, _ rails: UnsafeMutablePointer<UInt32>?) -> Int32 {

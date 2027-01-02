@@ -99,9 +99,18 @@ final class R82xxTuner {
         }
     }
 
+    static let defaultLNAThreshold: UInt8 = 0x53
+    static let defaultMixerThreshold: UInt8 = 0x75
+
     func setGain(using com: RTL2832Protocol, mode: GainMode) throws {
         switch mode {
         case .automatic:
+            if shadow[0x0d - 5] != Self.defaultLNAThreshold {
+                try write(com, reg: 0x0d, value: Self.defaultLNAThreshold, mask: 0xff)
+            }
+            if shadow[0x0e - 5] != Self.defaultMixerThreshold {
+                try write(com, reg: 0x0e, value: Self.defaultMixerThreshold, mask: 0xff)
+            }
             try writeMany(com, [
                 (0x05, 0x00, 0x10),
                 (0x07, 0x10, 0x10),
@@ -125,7 +134,30 @@ final class R82xxTuner {
                 (0x07, cMix, 0x1f),
                 (0x0c, cVGA, 0x9f)
             ])
+        case .hybrid(let lna, let mixer, let vga, let lnaThreshold, let mixerThreshold):
+            var ops: [(UInt8, UInt8, UInt8)] = [
+                (0x0d, lnaThreshold, 0xff),
+                (0x0e, mixerThreshold, 0xff)
+            ]
+            if let lna {
+                ops.append((0x05, 0x10 | min(15, lna), 0x1f))
+            } else {
+                ops.append((0x05, 0x00, 0x10))
+            }
+            if let mixer {
+                ops.append((0x07, min(15, mixer), 0x1f))
+            } else {
+                ops.append((0x07, 0x10, 0x10))
+            }
+            ops.append((0x0c, min(15, vga), 0x9f))
+            try writeMany(com, ops)
         }
+    }
+
+    /// Reads the live hardware LNA AGC gain code (`R3[3:0]`, `0...15`) over I2C.
+    func readLiveLNAGain(using com: RTL2832Protocol) throws -> UInt8 {
+        let status = try readReversed(com, count: 4)
+        return status[3] & 0x0f
     }
 
     /// Enables or disables R82xx fractional-N PLL sigma-delta dithering (`R18` / `0x12` bit 4, active-low).

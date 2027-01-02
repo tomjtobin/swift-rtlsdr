@@ -89,6 +89,15 @@ public enum GainMode: Equatable, Sendable {
     case manual(tenthsDB: Int)
     /// Explicit per-stage manual gain codes (each `0...15`): LNA (`R5[3:0]`), Mixer (`R7[3:0]`), VGA (`R12[3:0]`).
     case stages(lna: UInt8, mixer: UInt8, vga: UInt8)
+    /// Per-stage hybrid AGC/manual control (`nil` = hardware AGC, `0...15` = manual code)
+    /// with R82xx takeover thresholds (`R13` LNA VTHH/VTHL, default `0x53`; `R14` Mixer VTHH/VTHL, default `0x75`).
+    case hybrid(
+        lna: UInt8? = nil,
+        mixer: UInt8? = nil,
+        vga: UInt8 = 8,
+        lnaThreshold: UInt8 = 0x53,
+        mixerThreshold: UInt8 = 0x75
+    )
 }
 
 /// Direct ADC sampling mode (for HF reception below 28.8 MHz on non-upconverter dongles).
@@ -96,4 +105,17 @@ public enum DirectSamplingMode: Int, Equatable, Sendable {
     case off = 0
     case iBranch = 1
     case qBranch = 2
+}
+
+/// RTL2832U 16-tap half-symmetric demodulator anti-alias FIR (`page 1, reg 0x1c..0x2f`).
+public enum DemodFIR: Equatable, Sendable {
+    /// Selects the narrow anti-alias FIR at low sample rates (`<= 300 kS/s`, where the
+    /// 4:1 hardware prescaler engages) and the stock DVB-T FIR above `300 kS/s`.
+    case automatic
+    /// Conventional Osmocom/Realtek DVB-T 16-tap FIR at all sample rates.
+    case stock
+    /// Narrowband Kaiser low-pass FIR (`K(0.015, 2.5)`) for strong alias rejection at `225–300 kS/s`.
+    case narrow
+    /// Explicit 16 half-symmetric taps (`c[0..7]` in `-128...127`, `c[8..15]` in `-2048...2047`).
+    case custom([Int16])
 }
